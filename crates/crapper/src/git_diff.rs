@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::discover::{is_test_file, language_of};
 use crate::model::Entry;
 
-pub(crate) use ub_runtime::{ChangedLines, run_git};
+pub(crate) use ub_runtime::ChangedLines;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitError {

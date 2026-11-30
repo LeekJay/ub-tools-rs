@@ -32,7 +32,7 @@ dryer --focus-changed --json --threshold 0.8
 ```
 
 - Add `--base <ref>` for committed branch diffs. Pass `-s <source-root>` or path arguments when targeting a specific source root so duplicates against unchanged code are still detected.
-- `--focus-changed` implies `--no-metrics`, reports only pairs overlapping changed lines (plus all forms in new files), and prints excluded legacy counts on `stderr`.
+- `--focus-changed` implies `--no-metrics`, reports only pairs overlapping changed lines (plus all forms in new files), skips untouched legacy-only pairing, and prints the skipped untouched-form count on `stderr`.
 - Inspect potential intentional duplication before recommending abstraction.
 - **Exit codes.** `0` report written (always inspect JSON; exit `0` does not mean zero duplicates), `1` usage error, `2` unknown format.
 

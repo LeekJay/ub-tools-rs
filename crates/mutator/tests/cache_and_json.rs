@@ -687,3 +687,69 @@ fn changed_lines_scan_drops_zero_site_files_and_marks_missing_lcov_uncovered() {
         "expected compact line-3 killed sites only, got: {sites:?}"
     );
 }
+
+#[test]
+fn changed_lines_scan_bypasses_site_cache_on_small_diffs_while_full_scan_caches() {
+    fn git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let repo = TempDirGuard::new("mutator_it_small_diff_cache");
+    let cache_dir = TempDirGuard::new("mutator_it_small_diff_cache_dir");
+    let root = &repo.0;
+    git(root, &["init"]);
+    git(root, &["config", "user.name", "Mutator Test"]);
+    git(root, &["config", "user.email", "mutator@example.com"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let demo = root.join("src/demo.py");
+    fs::write(&demo, "def calc(a, b):\n    return a + b\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "initial"]);
+
+    fs::write(&demo, "def calc(a, b):\n    return a + b + 1\n").unwrap();
+    let scoped = run_mutator(
+        root,
+        &cache_dir.0,
+        &["--scan", "--changed-lines", "--no-coverage", "--json"],
+        &[],
+    );
+    assert_eq!(scoped.status.code(), Some(0));
+    assert!(
+        !cache_dir.0.exists() || fs::read_dir(&cache_dir.0).unwrap().next().is_none(),
+        "small --changed-lines scan must not create SiteCache"
+    );
+
+    // Full `--scan` populates `SiteCache`, and a follow-up small diff does not rewrite it.
+    let full = run_mutator(
+        root,
+        &cache_dir.0,
+        &["--scan", "--no-coverage", "--json"],
+        &[],
+    );
+    assert_eq!(full.status.code(), Some(0));
+    let cache_file = single_cache_file(&cache_dir.0);
+    let before = fs::read(&cache_file).unwrap();
+
+    fs::write(&demo, "def calc(a, b):\n    return a + b + 2\n").unwrap();
+    let scoped_after = run_mutator(
+        root,
+        &cache_dir.0,
+        &["--scan", "--changed-lines", "--no-coverage", "--json"],
+        &[],
+    );
+    assert_eq!(scoped_after.status.code(), Some(0));
+    let scoped_val: serde_json::Value = serde_json::from_slice(&scoped_after.stdout).unwrap();
+    assert!(scoped_val["summary"]["sites"].as_u64().unwrap() >= 2);
+    assert_eq!(fs::read(&cache_file).unwrap(), before);
+}

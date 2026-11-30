@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -154,32 +154,70 @@ pub fn git_changed_lines(
     root: &Path,
     base: Option<&str>,
 ) -> Result<Vec<(PathBuf, ChangedLines)>, GitCommandError> {
-    let (top_code, top_out, top_err) = run_git(root, &["rev-parse", "--show-toplevel"]);
+    let diff_target = base.unwrap_or("HEAD");
+    let ((top_code, top_out, top_err), (st_code, st_out, st_err), (diff_code, diff_out, diff_err)) =
+        std::thread::scope(|scope| {
+            let top_handle = scope.spawn(|| run_git(root, &["rev-parse", "--show-toplevel"]));
+            let st_handle = scope.spawn(|| {
+                run_git(
+                    root,
+                    &[
+                        "status",
+                        "--porcelain",
+                        "-z",
+                        "--no-renames",
+                        "--untracked-files=all",
+                        "--",
+                        ".",
+                    ],
+                )
+            });
+            let diff_handle = scope.spawn(|| {
+                run_git(
+                    root,
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "-U0",
+                        "--no-renames",
+                        "--no-ext-diff",
+                        "--no-color",
+                        "--no-prefix",
+                        diff_target,
+                        "--",
+                        ".",
+                    ],
+                )
+            });
+            (
+                top_handle.join().expect("git rev-parse thread"),
+                st_handle.join().expect("git status thread"),
+                diff_handle.join().expect("git diff thread"),
+            )
+        });
+
     if top_code != 0 {
         return Err(git_err(top_code, &top_err, "git status failed"));
     }
-    let (st_code, st_out, st_err) = run_git(
-        root,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    );
     if st_code != 0 {
         return Err(git_err(st_code, &st_err, "git status failed"));
+    }
+
+    // Only verify HEAD when `git diff HEAD` failed so normal runs avoid an extra subprocess.
+    let unborn_head = if base.is_none() && diff_code != 0 {
+        let (head_code, _, _) = run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        head_code != 0
+    } else {
+        false
+    };
+    if !unborn_head && diff_code != 0 {
+        return Err(git_err(diff_code, &diff_err, "git diff failed"));
     }
 
     let top = PathBuf::from(String::from_utf8_lossy(&top_out).trim());
     let limit = normalize_repo_path(root);
     let mut map: BTreeMap<PathBuf, ChangedLines> = BTreeMap::new();
-
-    let (head_code, _, _) = run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-    let unborn_head = base.is_none() && head_code != 0;
 
     for entry in st_out.split(|&b| b == 0) {
         if entry.len() < 4 {
@@ -187,6 +225,9 @@ pub fn git_changed_lines(
         }
         let is_untracked = entry.starts_with(b"?? ");
         if !is_untracked && !unborn_head {
+            continue;
+        }
+        if unborn_head && entry[..2].contains(&b'D') {
             continue;
         }
         let rel_str = String::from_utf8_lossy(&entry[3..]);
@@ -200,27 +241,6 @@ pub fn git_changed_lines(
         return Ok(map.into_iter().collect());
     }
 
-    let diff_target = base.unwrap_or("HEAD");
-    let (diff_code, diff_out, diff_err) = run_git(
-        root,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "-U0",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-color",
-            "--no-prefix",
-            diff_target,
-            "--",
-            ".",
-        ],
-    );
-    if diff_code != 0 {
-        return Err(git_err(diff_code, &diff_err, "git diff failed"));
-    }
-
     for (rel, ranges) in parse_diff_line_ranges(&diff_out) {
         if ranges.is_empty() {
             continue;
@@ -232,6 +252,54 @@ pub fn git_changed_lines(
     }
 
     Ok(map.into_iter().collect())
+}
+
+/// Collect added, modified, and untracked files under `root` from `git status -z`.
+pub fn git_changed_files(root: &Path) -> Result<Vec<PathBuf>, GitCommandError> {
+    let ((top_code, top_out, top_err), (st_code, st_out, st_err)) =
+        std::thread::scope(|scope| {
+            let top_handle = scope.spawn(|| run_git(root, &["rev-parse", "--show-toplevel"]));
+            let st_handle = scope.spawn(|| {
+                run_git(
+                    root,
+                    &[
+                        "status",
+                        "--porcelain",
+                        "-z",
+                        "--no-renames",
+                        "--untracked-files=all",
+                        "--",
+                        ".",
+                    ],
+                )
+            });
+            (
+                top_handle.join().expect("git rev-parse thread"),
+                st_handle.join().expect("git status thread"),
+            )
+        });
+
+    if top_code != 0 {
+        return Err(git_err(top_code, &top_err, "git status failed"));
+    }
+    if st_code != 0 {
+        return Err(git_err(st_code, &st_err, "git status failed"));
+    }
+
+    let top = PathBuf::from(String::from_utf8_lossy(&top_out).trim());
+    let limit = normalize_repo_path(root);
+    let mut found = BTreeSet::new();
+    for entry in st_out.split(|&b| b == 0) {
+        if entry.len() < 4 || entry[..2].contains(&b'D') {
+            continue;
+        }
+        let rel_str = String::from_utf8_lossy(&entry[3..]);
+        let path = normalize_repo_path(&top.join(rel_str.as_ref()));
+        if path.is_file() && path.starts_with(&limit) {
+            found.insert(path);
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -286,5 +354,119 @@ mod tests {
         assert!(all.overlaps(100, 120));
         assert!(all.contains_line(1));
         assert_eq!(all.to_line_set(), None);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> TempDirGuard {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ub_runtime_git_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        TempDirGuard(path)
+    }
+
+    fn git_ok(root: &Path, args: &[&str]) {
+        let (code, _, err) = run_git(root, args);
+        assert_eq!(code, 0, "git {args:?} failed: {err}");
+    }
+
+    #[test]
+    fn git_changed_files_and_lines_cover_unborn_dirty_base_deletions_and_errors() {
+        let plain = temp_dir("non_repo");
+        let err_files = git_changed_files(&plain.0).unwrap_err();
+        assert_eq!(err_files.code, 128);
+        assert!(err_files.message.to_lowercase().contains("not a git repository"));
+        let err_lines = git_changed_lines(&plain.0, None).unwrap_err();
+        assert_eq!(err_lines.code, 128);
+
+        let repo = temp_dir("repo");
+        let root = &repo.0;
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        git_ok(root, &["init"]);
+        git_ok(root, &["config", "user.email", "dev@example.com"]);
+        git_ok(root, &["config", "user.name", "Dev"]);
+
+        // Unborn HEAD: staged + untracked files both report as All and appear in git_changed_files.
+        let staged = root.join("src/staged.py");
+        let untracked = root.join("src/untracked.py");
+        std::fs::write(&staged, "a = 1\nb = 2\n").unwrap();
+        std::fs::write(&untracked, "c = 3\n").unwrap();
+        git_ok(root, &["add", "src/staged.py"]);
+
+        let unborn_files = git_changed_files(root).unwrap();
+        assert_eq!(
+            unborn_files,
+            vec![normalize_repo_path(&staged), normalize_repo_path(&untracked)]
+        );
+        let unborn_lines = git_changed_lines(root, None).unwrap();
+        assert_eq!(
+            unborn_lines,
+            vec![
+                (normalize_repo_path(&staged), ChangedLines::All),
+                (normalize_repo_path(&untracked), ChangedLines::All),
+            ]
+        );
+
+        // Initial commit + second commit to verify dirty, deletions, and `--base` diffing.
+        let gone = root.join("src/gone.py");
+        std::fs::write(&gone, "x = 0\n").unwrap();
+        std::fs::write(root.join("sub/keep.py"), "k = 1\n").unwrap();
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-m", "initial"]);
+
+        std::fs::write(&staged, "a = 10\nb = 2\n").unwrap();
+        std::fs::write(root.join("sub/keep.py"), "k = 2\n").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let added = root.join("src/space name.py");
+        std::fs::write(&added, "z = 1\n").unwrap();
+
+        let dirty_files = git_changed_files(root).unwrap();
+        assert!(!dirty_files.contains(&normalize_repo_path(&gone)));
+        assert!(dirty_files.contains(&normalize_repo_path(&staged)));
+        assert!(dirty_files.contains(&normalize_repo_path(&added)));
+
+        let sub_files = git_changed_files(&root.join("sub")).unwrap();
+        assert_eq!(sub_files, vec![normalize_repo_path(&root.join("sub/keep.py"))]);
+
+        let dirty_lines: HashMap<PathBuf, ChangedLines> =
+            git_changed_lines(root, None).unwrap().into_iter().collect();
+        assert!(!dirty_lines.contains_key(&normalize_repo_path(&gone)));
+        assert_eq!(
+            dirty_lines.get(&normalize_repo_path(&staged)),
+            Some(&ChangedLines::Ranges(vec![(1, 1)]))
+        );
+        assert_eq!(
+            dirty_lines.get(&normalize_repo_path(&added)),
+            Some(&ChangedLines::All)
+        );
+
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-m", "second"]);
+        let base_lines: HashMap<PathBuf, ChangedLines> = git_changed_lines(root, Some("HEAD~1"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            base_lines.get(&normalize_repo_path(&staged)),
+            Some(&ChangedLines::Ranges(vec![(1, 1)]))
+        );
+        assert_eq!(
+            base_lines.get(&normalize_repo_path(&added)),
+            Some(&ChangedLines::Ranges(vec![(1, 1)]))
+        );
     }
 }

@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use regex::Regex;
+use ub_runtime::FileStamp;
 
+use crate::cache::{CachedImports, ImportGraphCache};
 use crate::engine::{BaselineCache, BaselineKey};
 use crate::model::Site;
 use crate::path_util::{relative_posix, resolve_path, to_posix};
@@ -545,12 +547,19 @@ fn collect_js_sources_fast(root_resolved: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-fn imported_rel_paths(
+fn extract_specifiers(text: &str) -> Vec<String> {
+    if !text.contains("import") && !text.contains("from") && !text.contains("require") {
+        return Vec::new();
+    }
+    specifiers(text)
+}
+
+fn resolve_specifiers(
     source_rel: &str,
-    text: &str,
+    specs: &[String],
     known: &HashMap<String, String>,
 ) -> HashSet<String> {
-    if !text.contains("import") && !text.contains("from") && !text.contains("require") {
+    if specs.is_empty() {
         return HashSet::new();
     }
     let parent_rel = match source_rel.rsplit_once('/') {
@@ -558,8 +567,8 @@ fn imported_rel_paths(
         None => "",
     };
     let mut found = HashSet::new();
-    for spec in specifiers(text) {
-        let Some(norm) = resolve_relative_posix(parent_rel, &spec) else {
+    for spec in specs {
+        let Some(norm) = resolve_relative_posix(parent_rel, spec) else {
             continue;
         };
         if !norm.is_empty()
@@ -597,9 +606,29 @@ pub struct ImportGraph {
     reverse: HashMap<String, Vec<String>>,
 }
 
+struct ParsedImportSource {
+    rel: String,
+    stamp: Option<FileStamp>,
+    specifiers: Option<Vec<String>>,
+    imported: HashSet<String>,
+    was_miss: bool,
+}
+
 impl ImportGraph {
     /// Build a reverse-import graph across all JS/TS modules under `root` in parallel.
     pub fn build(root: &Path) -> Self {
+        Self::build_with_cache(root, false)
+    }
+
+    /// Build a reverse-import graph using the per-repository `UBC1` specifier cache when `use_cache` is true.
+    pub fn build_with_cache(root: &Path, use_cache: bool) -> Self {
+        let root_resolved = resolve_path(root);
+        let cache_path = use_cache.then(|| ImportGraphCache::repo_path(&root_resolved));
+        Self::build_with_cache_path(&root_resolved, cache_path.as_deref())
+    }
+
+    /// Build a reverse-import graph backed by an explicit optional cache path.
+    pub fn build_with_cache_path(root: &Path, cache_path: Option<&Path>) -> Self {
         let root_resolved = resolve_path(root);
         let sources = collect_js_sources_fast(&root_resolved);
         let mut canonical = HashMap::with_capacity(sources.len());
@@ -607,25 +636,75 @@ impl ImportGraph {
             canonical.insert(lookup_key(rel), rel.clone());
         }
 
-        let edges: Vec<(String, HashSet<String>)> = sources
+        let prior = cache_path.map(ImportGraphCache::load_from);
+        let parsed: Vec<ParsedImportSource> = sources
             .par_iter()
             .filter_map(|(path, rel)| {
-                let text = std::fs::read_to_string(path).ok()?;
-                let imported = imported_rel_paths(rel, &text, &canonical);
-                if imported.is_empty() {
-                    None
+                let stamp = if prior.is_some() {
+                    FileStamp::from_paths(path, 0, 0)
                 } else {
-                    Some((rel.clone(), imported))
+                    None
+                };
+                if let (Some(cache), Some(st)) = (prior.as_ref(), stamp)
+                    && let Some(cached_specs) = cache.get(rel, st)
+                {
+                    let imported = resolve_specifiers(rel, cached_specs, &canonical);
+                    return Some(ParsedImportSource {
+                        rel: rel.clone(),
+                        stamp: Some(st),
+                        specifiers: None,
+                        imported,
+                        was_miss: false,
+                    });
                 }
+                let text = std::fs::read_to_string(path).ok()?;
+                let specs = extract_specifiers(&text);
+                let imported = resolve_specifiers(rel, &specs, &canonical);
+                Some(ParsedImportSource {
+                    rel: rel.clone(),
+                    stamp,
+                    specifiers: if prior.is_some() { Some(specs) } else { None },
+                    imported,
+                    was_miss: true,
+                })
             })
             .collect();
 
         let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
-        for (importer, targets) in edges {
-            for target in targets {
-                reverse.entry(target).or_default().push(importer.clone());
+        let any_miss = parsed.iter().any(|item| item.was_miss);
+        let active_cacheable = parsed.iter().filter(|item| item.stamp.is_some()).count();
+
+        if let (Some(path), Some(mut cache)) = (cache_path, prior)
+            && (any_miss || cache.len() != active_cacheable)
+        {
+            let mut next_entries = HashMap::with_capacity(active_cacheable);
+            for item in parsed {
+                for target in item.imported {
+                    reverse.entry(target).or_default().push(item.rel.clone());
+                }
+                if let Some(st) = item.stamp {
+                    if let Some(specs) = item.specifiers {
+                        next_entries.insert(
+                            item.rel,
+                            CachedImports {
+                                stamp: st,
+                                specifiers: specs,
+                            },
+                        );
+                    } else if let Some(existing) = cache.remove(&item.rel) {
+                        next_entries.insert(item.rel, existing);
+                    }
+                }
+            }
+            ImportGraphCache::from_entries(next_entries).save_to(path);
+        } else {
+            for item in parsed {
+                for target in item.imported {
+                    reverse.entry(target).or_default().push(item.rel.clone());
+                }
             }
         }
+
         Self { canonical, reverse }
     }
 
@@ -665,12 +744,21 @@ impl ImportGraph {
 pub struct WorkerContext {
     cached: Option<(PathBuf, ImportGraph)>,
     disabled_persistent_cwds: HashSet<PathBuf>,
+    use_cache: bool,
 }
 
 impl WorkerContext {
-    /// Create an empty worker context.
+    /// Create an empty worker context without disk cache persistence.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a worker context that optionally persists the JS/TS `ImportGraph` specifier cache.
+    pub fn with_cache(use_cache: bool) -> Self {
+        Self {
+            use_cache,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn is_persistent_disabled(&self, cwd: &Path) -> bool {
@@ -696,7 +784,7 @@ impl WorkerContext {
             .as_ref()
             .is_some_and(|(r, _)| r == &root_resolved);
         if needs_build {
-            let graph = ImportGraph::build(&root_resolved);
+            let graph = ImportGraph::build_with_cache(&root_resolved, self.use_cache);
             self.cached = Some((root_resolved, graph));
         }
         self.cached
@@ -2257,6 +2345,69 @@ mod tests {
         assert_eq!(ctx.importers_of(&root, "src/a.ts"), a_importers);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_graph_cache_skips_reading_unchanged_sources_and_reacts_to_live_tree() {
+        let tmp = temp_dir("import_graph_disk_cache");
+        let root = tmp.join("repo");
+        let cache_file = tmp.join("imports.cache");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let a = root.join("src/a.ts");
+        let b = root.join("src/b.ts");
+        let a_src = "export const a = 1;\n";
+        let b_src = "import { a } from './a';\nexport const b = a;\n";
+        std::fs::write(&a, a_src).unwrap();
+        std::fs::write(&b, b_src).unwrap();
+
+        let uncached = ImportGraph::build(&root);
+        let cold = ImportGraph::build_with_cache_path(&root, Some(&cache_file));
+        assert_eq!(
+            cold.importers_of("src/a.ts"),
+            uncached.importers_of("src/a.ts")
+        );
+        assert!(cache_file.is_file());
+        let cache_bytes = std::fs::read(&cache_file).unwrap();
+
+        // Replace `src/b.ts` with non-UTF-8 bytes of identical length and mtime so a warm hit
+        // proves file contents are not read from disk and the cache file is not rewritten.
+        let b_mtime = std::fs::metadata(&b).unwrap().modified().unwrap();
+        let invalid = vec![0xFFu8; b_src.len()];
+        std::fs::write(&b, &invalid).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(b_mtime)
+            .unwrap();
+
+        let warm = ImportGraph::build_with_cache_path(&root, Some(&cache_file));
+        assert_eq!(
+            warm.importers_of("src/a.ts"),
+            HashSet::from(["src/b.ts".to_string()])
+        );
+        assert_eq!(std::fs::read(&cache_file).unwrap(), cache_bytes);
+
+        // Restoring `src/b.ts` and deleting `src/a.ts` updates resolved edges immediately even
+        // though `src/b.ts` keeps its cached specifiers.
+        std::fs::write(&b, b_src).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(b_mtime)
+            .unwrap();
+        std::fs::remove_file(&a).unwrap();
+        let after_delete = ImportGraph::build_with_cache_path(&root, Some(&cache_file));
+        assert!(after_delete.importers_of("src/a.ts").is_empty());
+
+        // Re-creating `src/a.ts` and removing the import from `src/b.ts` invalidates `b`'s cache.
+        std::fs::write(&a, a_src).unwrap();
+        std::fs::write(&b, "export const b = 2;\n").unwrap();
+        let after_edit = ImportGraph::build_with_cache_path(&root, Some(&cache_file));
+        assert!(after_edit.importers_of("src/a.ts").is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

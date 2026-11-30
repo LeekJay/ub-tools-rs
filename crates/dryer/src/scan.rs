@@ -1,7 +1,7 @@
 //! Read source files and pair forms that meet the similarity threshold.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -87,6 +87,12 @@ pub(crate) struct ScanCacheStats {
     pub wrote_cache: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheWritePolicy {
+    AlwaysOnMiss,
+    SkipSmallDelta { max_misses: usize },
+}
+
 struct MissTask {
     idx: usize,
     path: PathBuf,
@@ -121,6 +127,7 @@ fn parse_miss(task: &MissTask) -> Option<(usize, RawFileSlot)> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_hashed_with_cache_inner(
     files: &[PathBuf],
     root: &Path,
@@ -129,6 +136,7 @@ pub(crate) fn scan_hashed_with_cache_inner(
     use_cache: bool,
     cache_path_override: Option<&Path>,
     paths_resolved: bool,
+    write_policy: CacheWritePolicy,
 ) -> (Vec<HashedEntry>, Vec<String>, ScanCacheStats) {
     if files.is_empty() {
         return (Vec::new(), Vec::new(), ScanCacheStats::default());
@@ -257,10 +265,15 @@ pub(crate) fn scan_hashed_with_cache_inner(
         raw_slots[idx] = Some(slot);
     }
 
+    let should_write_cache = match write_policy {
+        CacheWritePolicy::AlwaysOnMiss => miss_count > 0 && any_parsed,
+        CacheWritePolicy::SkipSmallDelta { max_misses } => {
+            miss_count > 0 && any_parsed && (hits == 0 || miss_count > max_misses)
+        }
+    };
     let mut wrote_cache = false;
     if let Some(path) = cache_path
-        && miss_count > 0
-        && any_parsed
+        && should_write_cache
     {
         let active: Vec<(String, CachedFile)> = raw_slots
             .iter()
@@ -301,8 +314,16 @@ pub fn scan_hashed_with_cache(
     min_nodes: usize,
     use_cache: bool,
 ) -> (Vec<HashedEntry>, Vec<String>) {
-    let (entries, warnings, _) =
-        scan_hashed_with_cache_inner(files, root, min_lines, min_nodes, use_cache, None, false);
+    let (entries, warnings, _) = scan_hashed_with_cache_inner(
+        files,
+        root,
+        min_lines,
+        min_nodes,
+        use_cache,
+        None,
+        false,
+        CacheWritePolicy::AlwaysOnMiss,
+    );
     (entries, warnings)
 }
 
@@ -314,11 +335,51 @@ pub(crate) fn scan_and_find_duplicates_resolved(
     threshold: f64,
     use_cache: bool,
 ) -> (usize, Vec<Duplicate>, Vec<String>) {
-    let (entries, warnings, _) =
-        scan_hashed_with_cache_inner(files, root, min_lines, min_nodes, use_cache, None, true);
+    let (entries, warnings, _) = scan_hashed_with_cache_inner(
+        files,
+        root,
+        min_lines,
+        min_nodes,
+        use_cache,
+        None,
+        true,
+        CacheWritePolicy::AlwaysOnMiss,
+    );
     let count = entries.len();
     let candidates = find_duplicates_hashed(&entries, threshold);
     (count, candidates, warnings)
+}
+
+const FOCUS_CACHE_SKIP_DELTA_MAX_FILES: usize = 32;
+
+pub(crate) fn scan_and_find_focused_duplicates_resolved<F>(
+    files: &[PathBuf],
+    root: &Path,
+    min_lines: usize,
+    min_nodes: usize,
+    threshold: f64,
+    use_cache: bool,
+    is_focused: F,
+) -> (usize, Vec<Duplicate>, Vec<String>, usize)
+where
+    F: Fn(&HashedEntry) -> bool + Sync,
+{
+    let (entries, warnings, _) = scan_hashed_with_cache_inner(
+        files,
+        root,
+        min_lines,
+        min_nodes,
+        use_cache,
+        None,
+        true,
+        CacheWritePolicy::SkipSmallDelta {
+            max_misses: FOCUS_CACHE_SKIP_DELTA_MAX_FILES,
+        },
+    );
+    let count = entries.len();
+    let (candidates, untouched_forms) =
+        find_duplicates_focused_hashed(&entries, threshold, is_focused);
+    (count, candidates, warnings, untouched_forms)
 }
 
 pub fn scan_files(
@@ -777,10 +838,315 @@ pub fn find_duplicates_hashed(entries: &[HashedEntry], threshold: f64) -> Vec<Du
     )
 }
 
+fn emit_ordered_duplicate(
+    language: &str,
+    idx_a: usize,
+    entry_a: &HashedEntry,
+    idx_b: usize,
+    entry_b: &HashedEntry,
+    score: f64,
+) -> Duplicate {
+    if idx_a < idx_b {
+        make_duplicate(language, entry_a, entry_b, score)
+    } else {
+        make_duplicate(language, entry_b, entry_a, score)
+    }
+}
+
+fn find_focused_fallback(
+    language: &str,
+    group: &[&HashedEntry],
+    focused_flags: &[bool],
+    threshold: f64,
+) -> Vec<Duplicate> {
+    let focused_indices: Vec<usize> = focused_flags
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &is_f)| is_f.then_some(idx))
+        .collect();
+    focused_indices
+        .into_par_iter()
+        .flat_map(|i| {
+            let left = group[i];
+            let mut local = Vec::new();
+            for (j, &right) in group.iter().enumerate() {
+                if j == i || (focused_flags[j] && j < i) {
+                    continue;
+                }
+                if same_span(left, right) {
+                    continue;
+                }
+                let score = sorted_u128_jaccard(&left.fingerprints, &right.fingerprints);
+                if score >= threshold {
+                    local.push(emit_ordered_duplicate(language, i, left, j, right, score));
+                }
+            }
+            local
+        })
+        .collect()
+}
+
+struct FocusedTarget<'a> {
+    group_idx: usize,
+    entry: &'a HashedEntry,
+    len: usize,
+    min_k: usize,
+    tokens: Vec<u32>,
+}
+
+fn find_focused_indexed_group(
+    language: &str,
+    group: &[&HashedEntry],
+    focused_flags: &[bool],
+    threshold: f64,
+) -> Vec<Duplicate> {
+    let mut focused_vocab: HashMap<u128, u32> = HashMap::new();
+    let mut focused = Vec::new();
+    let mut min_f_len = usize::MAX;
+    let mut max_f_len = 0usize;
+
+    for (idx, (&entry, &is_f)) in group.iter().zip(focused_flags).enumerate() {
+        if !is_f || entry.fingerprints.is_empty() {
+            continue;
+        }
+        let len = entry.fingerprints.len();
+        min_f_len = min_f_len.min(len);
+        max_f_len = max_f_len.max(len);
+        let mut tokens = Vec::with_capacity(len);
+        for &fp in &entry.fingerprints {
+            let next_id = u32::try_from(focused_vocab.len()).expect("focused vocabulary fits u32");
+            let id = *focused_vocab.entry(fp).or_insert(next_id);
+            tokens.push(id);
+        }
+        tokens.sort_unstable();
+        focused.push(FocusedTarget {
+            group_idx: idx,
+            entry,
+            len,
+            min_k: min_overlap_for_len(len, threshold),
+            tokens,
+        });
+    }
+
+    if focused.is_empty() {
+        return Vec::new();
+    }
+
+    let use_postings = focused.len() > 32;
+    let focused_postings: Vec<Vec<usize>> = if use_postings {
+        let mut postings = vec![Vec::new(); focused_vocab.len()];
+        for (fi, target) in focused.iter().enumerate() {
+            for &tok in &target.tokens {
+                postings[tok as usize].push(fi);
+            }
+        }
+        postings
+    } else {
+        Vec::new()
+    };
+
+    group
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || CandidateScratch::new(focused.len()),
+            |scratch, (other_idx, &other_entry)| {
+                let len_j = other_entry.fingerprints.len();
+                if len_j == 0 {
+                    return Vec::new();
+                }
+                if len_j < min_f_len && (len_j as f64) / (min_f_len as f64) < threshold {
+                    return Vec::new();
+                }
+                if len_j > max_f_len && (max_f_len as f64) / (len_j as f64) < threshold {
+                    return Vec::new();
+                }
+
+                let mut matched_ids: Vec<u32> = other_entry
+                    .fingerprints
+                    .iter()
+                    .filter_map(|fp| focused_vocab.get(fp).copied())
+                    .collect();
+                let min_k_j = min_overlap_for_len(len_j, threshold);
+                if matched_ids.len() < min_k_j {
+                    return Vec::new();
+                }
+                matched_ids.sort_unstable();
+
+                let mut local = Vec::new();
+                if use_postings {
+                    let epoch = scratch.next_epoch();
+                    for &tok in &matched_ids {
+                        for &fi in &focused_postings[tok as usize] {
+                            if scratch.seen[fi] != epoch {
+                                scratch.seen[fi] = epoch;
+                                scratch.candidates.push(fi);
+                            }
+                        }
+                    }
+                    scratch.candidates.sort_unstable();
+                    for &fi in &scratch.candidates {
+                        let f = &focused[fi];
+                        check_focused_pair(
+                            language,
+                            f,
+                            other_idx,
+                            other_entry,
+                            len_j,
+                            min_k_j,
+                            &matched_ids,
+                            focused_flags,
+                            threshold,
+                            &mut local,
+                        );
+                    }
+                } else {
+                    for f in &focused {
+                        check_focused_pair(
+                            language,
+                            f,
+                            other_idx,
+                            other_entry,
+                            len_j,
+                            min_k_j,
+                            &matched_ids,
+                            focused_flags,
+                            threshold,
+                            &mut local,
+                        );
+                    }
+                }
+                local
+            },
+        )
+        .flatten()
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_focused_pair(
+    language: &str,
+    f: &FocusedTarget<'_>,
+    other_idx: usize,
+    other_entry: &HashedEntry,
+    len_j: usize,
+    min_k_j: usize,
+    matched_ids: &[u32],
+    focused_flags: &[bool],
+    threshold: f64,
+    out: &mut Vec<Duplicate>,
+) {
+    if other_idx == f.group_idx || (focused_flags[other_idx] && other_idx < f.group_idx) {
+        return;
+    }
+    let (small, big) = if f.len <= len_j {
+        (f.len, len_j)
+    } else {
+        (len_j, f.len)
+    };
+    if (small as f64) / (big as f64) < threshold {
+        return;
+    }
+    if same_span(f.entry, other_entry) {
+        return;
+    }
+    let min_needed = f.min_k.max(min_k_j);
+    let Some(shared) = intersect_at_least(&f.tokens, matched_ids, min_needed) else {
+        return;
+    };
+    let union = f.len + len_j - shared;
+    let score = shared as f64 / union as f64;
+    if score >= threshold {
+        out.push(emit_ordered_duplicate(
+            language,
+            f.group_idx,
+            f.entry,
+            other_idx,
+            other_entry,
+            score,
+        ));
+    }
+}
+
+/// Pair focused `HashedEntry` forms against the whole language group without computing untouched legacy-only pairs.
+pub(crate) fn find_duplicates_focused_hashed<F>(
+    entries: &[HashedEntry],
+    threshold: f64,
+    is_focused: F,
+) -> (Vec<Duplicate>, usize)
+where
+    F: Fn(&HashedEntry) -> bool + Sync,
+{
+    let mut untouched_forms = 0usize;
+    let mut by_language: BTreeMap<&str, (Vec<&HashedEntry>, Vec<bool>, usize)> = BTreeMap::new();
+    for entry in entries {
+        let focused = is_focused(entry);
+        if !focused {
+            untouched_forms += 1;
+        }
+        let slot = by_language.entry(entry.language.as_str()).or_default();
+        slot.0.push(entry);
+        slot.1.push(focused);
+        if focused {
+            slot.2 += 1;
+        }
+    }
+
+    if threshold > 1.0 {
+        return (Vec::new(), untouched_forms);
+    }
+
+    let mut found = Vec::new();
+    for (language, (group, focused_flags, focused_count)) in by_language {
+        if focused_count == 0 || group.len() < 2 {
+            continue;
+        }
+        let mut pairs = if threshold <= 0.0 {
+            find_focused_fallback(language, &group, &focused_flags, threshold)
+        } else if focused_count * 4 >= group.len() {
+            let focused_spans: HashSet<(&str, usize, usize)> = group
+                .iter()
+                .zip(&focused_flags)
+                .filter_map(|(&entry, &is_f)| {
+                    is_f.then_some((entry.file.as_str(), entry.start_line, entry.end_line))
+                })
+                .collect();
+            let mut full = find_duplicates_indexed_core(language, &group, threshold, &|entry| {
+                entry.fingerprints.iter().copied()
+            });
+            full.retain(|dup| {
+                focused_spans.contains(&(
+                    dup.left.file.as_str(),
+                    dup.left.start_line,
+                    dup.left.end_line,
+                )) || focused_spans.contains(&(
+                    dup.right.file.as_str(),
+                    dup.right.start_line,
+                    dup.right.end_line,
+                ))
+            });
+            full
+        } else {
+            find_focused_indexed_group(language, &group, &focused_flags, threshold)
+        };
+        found.append(&mut pairs);
+    }
+
+    found.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.language.cmp(&b.language))
+            .then_with(|| a.left.file.cmp(&b.left.file))
+            .then_with(|| a.left.start_line.cmp(&b.left.start_line))
+            .then_with(|| a.right.file.cmp(&b.right.file))
+            .then_with(|| a.right.start_line.cmp(&b.right.start_line))
+    });
+    (found, untouched_forms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn make_entry(
         file: &str,
@@ -1021,8 +1387,16 @@ mod tests {
         assert_eq!(uncached_warnings.len(), 1);
         assert!(uncached_warnings[0].starts_with("right.cljc:"));
 
-        let (cold_entries, cold_warnings, cold_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (cold_entries, cold_warnings, cold_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(cold_stats.hits, 0);
         assert_eq!(cold_stats.misses, 3);
         assert!(cold_stats.wrote_cache);
@@ -1035,8 +1409,16 @@ mod tests {
         let bytes_before = std::fs::read(&cache_file).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        let (warm_entries, warm_warnings, warm_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (warm_entries, warm_warnings, warm_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(warm_stats.hits, 3);
         assert_eq!(warm_stats.misses, 0);
         assert!(!warm_stats.wrote_cache);
@@ -1058,13 +1440,29 @@ mod tests {
         let files = write_clojure_fixture(&repo);
         let cache_file = dir.path().join("dryer.cache");
 
-        let (strict_entries, _, strict_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 10, 100, true, Some(&cache_file), false);
+        let (strict_entries, _, strict_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            10,
+            100,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert!(strict_entries.is_empty());
         assert!(strict_stats.wrote_cache);
 
-        let (relaxed_entries, relaxed_warnings, relaxed_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 2, 3, true, Some(&cache_file), false);
+        let (relaxed_entries, relaxed_warnings, relaxed_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            2,
+            3,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(relaxed_stats.hits, 3);
         assert_eq!(relaxed_stats.misses, 0);
         assert!(!relaxed_stats.wrote_cache);
@@ -1074,8 +1472,16 @@ mod tests {
         assert_eq!(relaxed_warnings, expected_warnings);
         assert!(relaxed_entries.iter().any(|e| e.file == "small.cljc"));
 
-        let (mid_entries, _, mid_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (mid_entries, _, mid_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(mid_stats.hits, 3);
         assert_eq!(mid_stats.misses, 0);
         assert!(!mid_stats.wrote_cache);
@@ -1093,8 +1499,16 @@ mod tests {
         let files = write_clojure_fixture(&repo);
         let cache_file = dir.path().join("dryer.cache");
 
-        let (_, _, first_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (_, _, first_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(first_stats.misses, 3);
         assert!(first_stats.wrote_cache);
 
@@ -1105,8 +1519,16 @@ mod tests {
         )
         .unwrap();
 
-        let (edited_entries, edited_warnings, edit_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (edited_entries, edited_warnings, edit_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(edit_stats.hits, 2);
         assert_eq!(edit_stats.misses, 1);
         assert!(edit_stats.wrote_cache);
@@ -1116,8 +1538,16 @@ mod tests {
 
         // Corrupt cache on disk; scan must recover cleanly without error.
         std::fs::write(&cache_file, b"UBC1\x02\x00\x00\x00corrupt").unwrap();
-        let (recovered_entries, recovered_warnings, corrupt_stats) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (recovered_entries, recovered_warnings, corrupt_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(corrupt_stats.hits, 0);
         assert_eq!(corrupt_stats.misses, 3);
         assert!(corrupt_stats.wrote_cache);
@@ -1125,8 +1555,16 @@ mod tests {
         assert_eq!(recovered_warnings, expected_warnings);
 
         // Subsequent warm run hits the repaired cache.
-        let (_, _, after_repair) =
-            scan_hashed_with_cache_inner(&files, &repo, 3, 8, true, Some(&cache_file), false);
+        let (_, _, after_repair) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::AlwaysOnMiss,
+        );
         assert_eq!(after_repair.hits, 3);
         assert_eq!(after_repair.misses, 0);
         assert!(!after_repair.wrote_cache);
@@ -1174,5 +1612,105 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn focused_matching_matches_full_scan_plus_retain_and_skips_small_delta_writes() {
+        let mut entries = Vec::new();
+        for i in 0..80usize {
+            let mut fps: Vec<u128> = match i % 5 {
+                0 => vec![1, 2, 3, 4, 5, 6],
+                1 => vec![1, 2, 3, 4, 5, 7],
+                2 => vec![10, 11, 12, 13],
+                3 => vec![1, 2, 20, 21, 22, 23, 24, 25],
+                _ => vec![],
+            };
+            fps.sort_unstable();
+            fps.dedup();
+            entries.push(HashedEntry {
+                language: if i < 70 { "typescript" } else { "python" }.to_string(),
+                file: format!("src/f{i:02}.ts"),
+                start_line: (i % 3) * 10 + 1,
+                end_line: (i % 3) * 10 + 8,
+                nodes: 24,
+                fingerprints: fps,
+            });
+        }
+
+        let focus_sets: &[&[usize]] = &[
+            &[],
+            &[0],
+            &[1, 70],
+            &[0, 1, 5, 6, 71],
+            // >= 25% of entries focused -> hits full indexed fallback branch
+            &(0..30).collect::<Vec<_>>(),
+            // Large focused set (> 32 items) -> hits postings-backed focused branch
+            &(0..40).step_by(2).collect::<Vec<_>>(),
+        ];
+
+        for &focus_ids in focus_sets {
+            let focused_files: std::collections::HashSet<String> =
+                focus_ids.iter().map(|&i| format!("src/f{i:02}.ts")).collect();
+            let is_focused = |e: &HashedEntry| focused_files.contains(&e.file);
+            for threshold in [0.0, 0.5, 0.8, 0.82, 1.0, 1.1] {
+                let mut expected = find_duplicates_hashed(&entries, threshold);
+                expected.retain(|dup| {
+                    focused_files.contains(&dup.left.file)
+                        || focused_files.contains(&dup.right.file)
+                });
+                let (actual, untouched) =
+                    find_duplicates_focused_hashed(&entries, threshold, is_focused);
+                assert_eq!(
+                    actual, expected,
+                    "parity mismatch for focus_len={} threshold={threshold}",
+                    focus_ids.len()
+                );
+                let expected_untouched = entries.iter().filter(|e| !is_focused(e)).count();
+                assert_eq!(untouched, expected_untouched);
+            }
+        }
+
+        // Verify CacheWritePolicy::SkipSmallDelta writes cold cache and skips small-delta rewrite.
+        let dir = TempDirGuard::new("skip-small-delta");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let files = write_clojure_fixture(&repo);
+        let cache_file = dir.path().join("dryer.cache");
+
+        let (_, _, cold_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::SkipSmallDelta { max_misses: 32 },
+        );
+        assert_eq!(cold_stats.hits, 0);
+        assert!(cold_stats.wrote_cache);
+        let cold_bytes = std::fs::read(&cache_file).unwrap();
+
+        std::fs::write(
+            &files[0],
+            "(ns sample.left)\n\n(defn alpha [xs]\n  (let [ys (filter odd? xs)]\n    (vec (map inc ys))))\n",
+        )
+        .unwrap();
+        let (fresh_entries, _, delta_stats) = scan_hashed_with_cache_inner(
+            &files,
+            &repo,
+            3,
+            8,
+            true,
+            Some(&cache_file),
+            false,
+            CacheWritePolicy::SkipSmallDelta { max_misses: 32 },
+        );
+        assert_eq!(delta_stats.hits, 2);
+        assert_eq!(delta_stats.misses, 1);
+        assert!(!delta_stats.wrote_cache);
+        assert_eq!(std::fs::read(&cache_file).unwrap(), cold_bytes);
+        let (uncached, _) = scan_files(&files, &repo, 3, 8);
+        assert_eq!(fresh_entries, hashed_from_uncached(&uncached));
     }
 }

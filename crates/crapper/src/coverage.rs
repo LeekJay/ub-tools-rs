@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -943,6 +943,124 @@ pub fn parse_jacoco_source_lines(text: &str) -> Result<BTreeMap<String, BTreeSet
 pub type FormHtmlMap = BTreeMap<String, BTreeMap<usize, (usize, usize)>>;
 
 #[derive(Debug, Clone, Default)]
+struct PathIndex {
+    exact: HashMap<String, String>,
+    by_basename: HashMap<String, Vec<(String, Vec<String>)>>,
+}
+
+impl PathIndex {
+    fn build<V>(map: &BTreeMap<String, V>) -> Self {
+        let mut exact = HashMap::with_capacity(map.len());
+        let mut by_basename: HashMap<String, Vec<(String, Vec<String>)>> =
+            HashMap::with_capacity(map.len());
+        for original in map.keys() {
+            let norm = normalize_path(original);
+            exact.entry(norm.clone()).or_insert_with(|| original.clone());
+            let parts = segments(&norm);
+            if let Some(base) = parts.last().cloned() {
+                by_basename
+                    .entry(base)
+                    .or_default()
+                    .push((original.clone(), parts));
+            }
+        }
+        Self { exact, by_basename }
+    }
+
+    fn select_key<'a>(
+        &'a self,
+        source_path: &str,
+        source_parts_by_base: impl FnOnce() -> &'a HashMap<String, Vec<Vec<String>>>,
+    ) -> Option<&'a str> {
+        let relative = normalize_path(source_path);
+        if let Some(orig) = self.exact.get(&relative) {
+            return Some(orig.as_str());
+        }
+        let cands = candidates(source_path);
+        for cand in &cands {
+            if cand != &relative
+                && let Some(orig) = self.exact.get(cand)
+            {
+                return Some(orig.as_str());
+            }
+        }
+
+        let parts_of = nonempty_parts(&cands);
+        if parts_of.is_empty() {
+            return None;
+        }
+        let sp_map = source_parts_by_base();
+
+        let mut forward: Vec<(usize, &str)> = Vec::new();
+        for (_cand, parts) in &parts_of {
+            let Some(base) = parts.last() else {
+                continue;
+            };
+            let Some(items) = self.by_basename.get(base) else {
+                continue;
+            };
+            let sp = sp_map.get(base).map(Vec::as_slice).unwrap_or(&[]);
+            for (original, key_parts) in items {
+                if !key_has_suffix(key_parts, parts) {
+                    continue;
+                }
+                if longer_source_owns(key_parts, parts.len(), sp) {
+                    continue;
+                }
+                forward.push((key_parts.len() - parts.len(), original.as_str()));
+            }
+        }
+        if let Some(smallest) = forward.iter().map(|(extra, _)| *extra).min() {
+            let mut chosen = Vec::new();
+            for (extra, key) in forward {
+                if extra == smallest && !chosen.contains(&key) {
+                    chosen.push(key);
+                }
+            }
+            return if chosen.len() == 1 {
+                Some(chosen[0])
+            } else {
+                None
+            };
+        }
+
+        let own: BTreeSet<&Vec<String>> = parts_of.iter().map(|(_, p)| p).collect();
+        let mut unique: Vec<&str> = Vec::new();
+        for (_cand, parts) in &parts_of {
+            let Some(base) = parts.last() else {
+                continue;
+            };
+            let Some(items) = self.by_basename.get(base) else {
+                continue;
+            };
+            let sp = sp_map.get(base).map(Vec::as_slice).unwrap_or(&[]);
+            for (original, key_parts) in items {
+                if !key_is_proper_suffix(parts, key_parts) {
+                    continue;
+                }
+                let other_owns = sp.iter().any(|other| {
+                    !own.contains(other)
+                        && other.len() >= key_parts.len()
+                        && other[other.len() - key_parts.len()..] == *key_parts
+                });
+                if other_owns {
+                    continue;
+                }
+                let orig = original.as_str();
+                if !unique.contains(&orig) {
+                    unique.push(orig);
+                }
+            }
+        }
+        if unique.len() == 1 {
+            Some(unique[0])
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct CoverageBundle {
     pub lcov: BTreeMap<String, FileCoverage>,
     pub go_profile: Option<BTreeMap<String, Vec<GoSegment>>>,
@@ -952,6 +1070,12 @@ pub struct CoverageBundle {
     pub source_parts: Vec<Vec<String>>,
     pub root: Option<PathBuf>,
     pub newest_report_mtime: Option<SystemTime>,
+    pub(crate) bound_sources: Vec<String>,
+    lcov_index: OnceLock<PathIndex>,
+    go_index: OnceLock<PathIndex>,
+    form_html_index: OnceLock<PathIndex>,
+    swift_index: OnceLock<PathIndex>,
+    source_parts_by_basename: OnceLock<HashMap<String, Vec<Vec<String>>>>,
 }
 
 impl CoverageBundle {
@@ -967,6 +1091,49 @@ impl CoverageBundle {
             }
         }
         self.source_parts = found;
+        self.bound_sources.clear();
+        self.source_parts_by_basename = OnceLock::new();
+    }
+
+    pub(crate) fn bind_sources_lazy(&mut self, paths: Vec<String>) {
+        self.source_parts.clear();
+        self.bound_sources = paths;
+        self.source_parts_by_basename = OnceLock::new();
+    }
+
+    fn source_parts_map(&self) -> &HashMap<String, Vec<Vec<String>>> {
+        self.source_parts_by_basename.get_or_init(|| {
+            let mut seen: BTreeSet<Vec<String>> = self.source_parts.iter().cloned().collect();
+            for source in &self.bound_sources {
+                for candidate in candidates(source) {
+                    let parts = segments(&candidate);
+                    if !parts.is_empty() {
+                        seen.insert(parts);
+                    }
+                }
+            }
+            let mut by_base: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+            for parts in seen {
+                if let Some(base) = parts.last() {
+                    by_base.entry(base.clone()).or_default().push(parts);
+                }
+            }
+            by_base
+        })
+    }
+
+    fn lookup_indexed<'a, V>(
+        &self,
+        map: &'a BTreeMap<String, V>,
+        slot: &OnceLock<PathIndex>,
+        source_path: &str,
+    ) -> Option<&'a V> {
+        if map.is_empty() {
+            return None;
+        }
+        let index = slot.get_or_init(|| PathIndex::build(map));
+        let key = index.select_key(source_path, || self.source_parts_map())?;
+        map.get(key)
     }
 
     pub fn percent_for(&self, function: &Function) -> Option<f64> {
@@ -1004,12 +1171,17 @@ impl CoverageBundle {
                         return true;
                     }
                 }
-                lookup(profile, path, &self.source_parts).is_some()
+                self.lookup_indexed(profile, &self.go_index, path).is_some()
             }),
-            "swift" => lookup(&self.swift, path, &self.source_parts).is_some(),
+            "swift" => self
+                .lookup_indexed(&self.swift, &self.swift_index, path)
+                .is_some(),
             _ => {
-                lookup(&self.form_html, path, &self.source_parts).is_some()
-                    || lookup(&self.lcov, path, &self.source_parts).is_some()
+                self.lookup_indexed(&self.form_html, &self.form_html_index, path)
+                    .is_some()
+                    || self
+                        .lookup_indexed(&self.lcov, &self.lcov_index, path)
+                        .is_some()
             }
         }
     }
@@ -1052,12 +1224,14 @@ impl CoverageBundle {
                 return segments_percent(Some(segs), function.start_line, function.end_line);
             }
         }
-        let segs = lookup(profile, &function.path, &self.source_parts).map(Vec::as_slice);
+        let segs = self
+            .lookup_indexed(profile, &self.go_index, &function.path)
+            .map(Vec::as_slice);
         segments_percent(segs, function.start_line, function.end_line)
     }
 
     fn swift_percent(&self, function: &Function) -> Option<f64> {
-        let record = lookup(&self.swift, &function.path, &self.source_parts)?;
+        let record = self.lookup_indexed(&self.swift, &self.swift_index, &function.path)?;
         if !record.regions.is_empty() {
             Some(region_percent(
                 &record.regions,
@@ -1074,10 +1248,12 @@ impl CoverageBundle {
     }
 
     fn file_percent(&self, function: &Function) -> Option<f64> {
-        if let Some(html) = lookup(&self.form_html, &function.path, &self.source_parts) {
+        if let Some(html) =
+            self.lookup_indexed(&self.form_html, &self.form_html_index, &function.path)
+        {
             return percent_for_range(Some(html), function.start_line, function.end_line);
         }
-        let record = lookup(&self.lcov, &function.path, &self.source_parts)?;
+        let record = self.lookup_indexed(&self.lcov, &self.lcov_index, &function.path)?;
         if let Some(branched) = branch_percent(record, function.start_line, function.end_line) {
             return Some(branched);
         }
@@ -1240,7 +1416,11 @@ fn merge_forms(root: &Path) -> (FormHtmlMap, Option<SystemTime>) {
     if !coverage_dir.is_dir() {
         return (found, newest);
     }
-    for entry in walkdir::WalkDir::new(&coverage_dir).into_iter().flatten() {
+    for entry in walkdir::WalkDir::new(&coverage_dir)
+        .into_iter()
+        .filter_entry(|e| !(e.file_type().is_dir() && e.file_name() == "lcov-report"))
+        .flatten()
+    {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1323,11 +1503,40 @@ pub fn load_swift(root: &Path) -> BTreeMap<String, SwiftFile> {
 }
 
 pub fn load_bundle(root: &Path) -> CoverageBundle {
-    let (lcov, lcov_mtime) = merge_lcov(root);
-    let (go_profile, go_mtime) = merge_go(root);
-    let (jacoco, jacoco_mtime) = merge_jacoco(root);
-    let (form_html, forms_mtime) = merge_forms(root);
-    let (swift, swift_mtime) = merge_swift(root);
+    let all = HashSet::from(["clojure", "java", "go", "typescript", "swift"]);
+    load_bundle_for_languages(root, &all)
+}
+
+/// Load only the coverage report formats needed by `languages` under `root`.
+pub fn load_bundle_for_languages(root: &Path, languages: &HashSet<&str>) -> CoverageBundle {
+    let need_lcov = languages
+        .iter()
+        .any(|lang| !matches!(*lang, "java" | "go" | "swift"));
+    let (lcov, lcov_mtime) = if need_lcov {
+        merge_lcov(root)
+    } else {
+        (BTreeMap::new(), None)
+    };
+    let (go_profile, go_mtime) = if languages.contains("go") {
+        merge_go(root)
+    } else {
+        (BTreeMap::new(), None)
+    };
+    let (jacoco, jacoco_mtime) = if languages.contains("java") {
+        merge_jacoco(root)
+    } else {
+        (BTreeMap::new(), None)
+    };
+    let (form_html, forms_mtime) = if languages.contains("clojure") {
+        merge_forms(root)
+    } else {
+        (BTreeMap::new(), None)
+    };
+    let (swift, swift_mtime) = if languages.contains("swift") {
+        merge_swift(root)
+    } else {
+        (BTreeMap::new(), None)
+    };
     let newest_report_mtime = [lcov_mtime, go_mtime, jacoco_mtime, forms_mtime, swift_mtime]
         .into_iter()
         .flatten()
@@ -1349,6 +1558,7 @@ pub fn load_bundle(root: &Path) -> CoverageBundle {
         source_parts: Vec::new(),
         root: Some(root.to_path_buf()),
         newest_report_mtime,
+        ..Default::default()
     }
 }
 
@@ -1555,6 +1765,134 @@ mod tests {
         );
         assert!(loaded_cov_wins.contains_key("src/only_target.ts"));
         assert!(loaded_cov_wins.contains_key("src/only_cov.ts"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indexed_bundle_lookup_matches_legacy_select_key_and_scopes_by_language() {
+        let mut lcov = BTreeMap::new();
+        let make_cov = |line_hit: usize| {
+            let mut fc = FileCoverage::default();
+            fc.lines.insert(1, (line_hit, 1));
+            fc
+        };
+        lcov.insert("src/exact.ts".to_string(), make_cov(1));
+        lcov.insert("nested/pkg/deep.ts".to_string(), make_cov(1));
+        lcov.insert("dup/same.ts".to_string(), make_cov(1));
+        lcov.insert("other/same.ts".to_string(), make_cov(0));
+        lcov.insert("sub.ts".to_string(), make_cov(1));
+        lcov.insert("ambig.ts".to_string(), make_cov(1));
+
+        let mut bundle = CoverageBundle {
+            lcov: lcov.clone(),
+            ..Default::default()
+        };
+        let bound = vec![
+            "src/exact.ts".to_string(),
+            "pkg/deep.ts".to_string(),
+            "same.ts".to_string(),
+            "nested/sub.ts".to_string(),
+            "alpha/ambig.ts".to_string(),
+            "beta/ambig.ts".to_string(),
+            "missing.ts".to_string(),
+        ];
+        bundle.bind_sources_lazy(bound.clone());
+
+        let mut legacy = CoverageBundle {
+            lcov,
+            ..Default::default()
+        };
+        legacy.bind_sources(&bound);
+
+        for path in &bound {
+            let f = sample_fn("typescript", path, 1, 1);
+            let indexed_pct = bundle.percent_for(&f);
+            let legacy_pct = lookup(&legacy.lcov, path, &legacy.source_parts)
+                .and_then(|rec| percent_for_range(Some(&rec.lines), 1, 1));
+            assert_eq!(indexed_pct, legacy_pct, "parity mismatch on {path}");
+            assert_eq!(
+                bundle.has_coverage_for_entry(path, "typescript", "m", "f"),
+                lookup(&legacy.lcov, path, &legacy.source_parts).is_some(),
+                "has_coverage parity mismatch on {path}"
+            );
+        }
+
+        // Verify `longer_source_owns`: `nested/pkg/deep.ts` belongs to `nested/pkg/deep.ts`, not `pkg/deep.ts`.
+        let mut lcov_own = BTreeMap::new();
+        lcov_own.insert("nested/pkg/deep.ts".to_string(), make_cov(1));
+        let sources_own = vec!["pkg/deep.ts".to_string(), "nested/pkg/deep.ts".to_string()];
+        let mut own_bundle = CoverageBundle {
+            lcov: lcov_own.clone(),
+            ..Default::default()
+        };
+        own_bundle.bind_sources_lazy(sources_own.clone());
+        let mut own_legacy = CoverageBundle {
+            lcov: lcov_own,
+            ..Default::default()
+        };
+        own_legacy.bind_sources(&sources_own);
+        for path in &sources_own {
+            let f = sample_fn("typescript", path, 1, 1);
+            assert_eq!(
+                own_bundle.percent_for(&f),
+                lookup(&own_legacy.lcov, path, &own_legacy.source_parts)
+                    .and_then(|rec| percent_for_range(Some(&rec.lines), 1, 1)),
+                "longer_source_owns mismatch on {path}"
+            );
+        }
+
+        // Verify `merge_forms` skips `target/coverage/lcov-report/*.html` and
+        // `load_bundle_for_languages(["typescript"])` skips Java/Go/Swift/Clojure reports.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "crapper_lang_scope_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("coverage")).unwrap();
+        fs::create_dir_all(root.join("target/coverage/lcov-report")).unwrap();
+        fs::create_dir_all(root.join("target/site/jacoco")).unwrap();
+        fs::create_dir_all(root.join("target/coverage/swift")).unwrap();
+        fs::write(
+            root.join("coverage/lcov.info"),
+            "SF:src/app.ts\nDA:1,1\nend_of_record\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("target/coverage/lcov-report/fake.html"),
+            "<span title=\"1 out of 1 forms covered\">   1&nbsp;form</span>",
+        )
+        .unwrap();
+        fs::write(
+            root.join("target/coverage/real.html"),
+            "<span title=\"1 out of 1 forms covered\">   1&nbsp;form</span>",
+        )
+        .unwrap();
+        fs::write(root.join("coverage.out"), "mode: set\ndemo/main.go:1.1,2.2 1 1\n").unwrap();
+        fs::write(
+            root.join("target/site/jacoco/jacoco.xml"),
+            "<report><package><class name=\"demo/A\"><method name=\"m\" line=\"1\"><counter type=\"INSTRUCTION\" missed=\"0\" covered=\"1\"/></method></class></package></report>",
+        )
+        .unwrap();
+        fs::write(
+            root.join("target/coverage/swift/cov.json"),
+            r#"{"data":[{"files":[{"filename":"Box.swift","segments":[[1,1,1,true,true,false]]}]}]}"#,
+        )
+        .unwrap();
+
+        let forms = load_form_html(&root);
+        assert!(forms.contains_key("real"));
+        assert!(!forms.contains_key("lcov-report/fake"));
+
+        let ts_only = load_bundle_for_languages(&root, &HashSet::from(["typescript"]));
+        assert!(ts_only.lcov.contains_key("src/app.ts"));
+        assert!(ts_only.go_profile.is_none());
+        assert!(ts_only.jacoco.is_none());
+        assert!(ts_only.form_html.is_empty());
+        assert!(ts_only.swift.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

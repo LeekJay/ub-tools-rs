@@ -6,7 +6,7 @@ Parity-verified pure Rust rewrites (`#![forbid(unsafe_code)]`) of Uncle Bob's qu
 
 ![Rust Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-dea584?style=flat-square&logo=rust&logoColor=white)
 ![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbidden-2ea44f?style=flat-square)
-![Tests 177 Passing](https://img.shields.io/badge/tests-177_passing-2ea44f?style=flat-square)
+![Tests 189 Passing](https://img.shields.io/badge/tests-189_passing-2ea44f?style=flat-square)
 ![License 0BSD and MIT](https://img.shields.io/badge/license-0BSD_%2F_MIT-0969da?style=flat-square)
 
 [Quick Start](#quick-start) · [Workspace](#workspace) · [Agent Skills](#agent-skills) · [Safeguards](#safeguards) · [Benchmarks](#benchmarks) · [Configuration](#configuration)
@@ -91,14 +91,14 @@ Copy-Item -Recurse skills\ub-mode, skills\ub-quality-gate "$HOME\.claude\skills\
 ### Incremental caching and JSON output
 
 * **Per-repository `UBC1` caches** store parsed AST complexity records in `crapper`, compact 128-bit truncated SHA-256 subtree fingerprint hashes in `dryer`, and discovered mutation sites in `mutator`, placed outside repositories under the cache directory.
-* **Stamps and zero-write warm hits** invalidate per file via `(mtime_ns, size)` plus nearest `go.mod`, `Cargo.toml`, and `Package.swift` manifest stamps in `crapper` and `mutator`; warm runs with zero misses skip rewriting cache files and keep exact stdout parity.
-* **Bypass, diff scoping, and JSON** support `--no-cache` (or `UB_TOOLS_NO_CACHE=1`), stream `[mutator] START`, `[done/total]`, and `[mutator] DONE` progress plus unified `[crapper]`, `[dryer]`, and `[mutator]` `stderr` status verdicts (separating `this run` vs. `carried-forward` outcomes in `mutator`), support `git diff` scoping (`crapper --changed-functions`, `dryer --focus-changed`, `mutator --changed-lines`, all with optional `--base <ref>`), and emit versioned `v1` JSON on `stdout` via `--json` with matching exit codes.
+* **Stamps, small-diff bypass, and zero-write warm hits** invalidate per file via `(mtime_ns, size)` plus nearest `go.mod`, `Cargo.toml`, and `Package.swift` manifest stamps in `crapper` and `mutator`; warm runs with zero misses skip rewriting cache files, small `git` diff runs (`<= 32` files) bypass `UBC1` cache loading/rewriting in `crapper` and `mutator`, and `dryer --focus-changed` skips rewriting warm caches on small deltas (`<= 32` misses) while keeping exact stdout parity.
+* **Bypass, diff scoping, and JSON** support `--no-cache` (or `UB_TOOLS_NO_CACHE=1`), stream `[mutator] START`, `[done/total]`, and `[mutator] DONE` progress plus unified `[crapper]`, `[dryer]`, and `[mutator]` `stderr` status verdicts (separating `this run` vs. `carried-forward` outcomes in `mutator`), support parallel `git` diff scoping (`crapper --changed-functions`, `dryer --focus-changed`, `mutator --changed-lines`, all with optional `--base <ref>`), and emit versioned `v1` JSON on `stdout` via `--json` with matching exit codes.
 
 ### Core Rust optimizations
 
-* Parallel file discovery, parsing, and AST extraction via `rayon` with pruned directory traversal (`SKIP_DIRS`, `lcov-report`).
-* Prefix-filtered Jaccard similarity in `dryer` with compact integer token interning, frequency ordering, length-ratio bounds, and two-pointer early-exit intersection.
-* Zero-regex LCOV parsing with basename buckets in `crapper`, plus `RwLock` + `NormalizedIndex` coverage caching, single-pass `.metrics/mutate/*.edn` history indexing, skipped SHA-256 form hashing without prior history, reusable in-memory JS/TS reverse-import graphs, Vitest / Vite+ (`vp test`) persistent per-worker runners with `ImportGraph` test scoping and automatic subprocess fallback (`--no-persistent-runner`, `--timeout <seconds>`), incremental `.metrics/mutate/*.edn` checkpointing, and parallel single-write `run-active` worker overlays with symlinked read-only lockfiles in `mutator`.
+* Parallel `git` status/diff discovery in `ub-runtime`, plus parallel file discovery, parsing, and AST extraction via `rayon` with pruned directory traversal (`SKIP_DIRS`, `lcov-report`).
+* Prefix-filtered Jaccard similarity in `dryer` with compact integer token interning, frequency ordering, length-ratio bounds, two-pointer early-exit intersection, and focused pair matching in `--focus-changed` without pairing untouched legacy forms.
+* Zero-regex LCOV parsing with basename buckets, language-scoped bundle loading, `lcov-report` HTML skipping, and indexed `O(1)` exact path lookup with lazy `OnceLock` fallback in `crapper`, plus `RwLock` + `NormalizedIndex` coverage caching, single-pass `.metrics/mutate/*.edn` history indexing, skipped SHA-256 form hashing without prior history, persistent `UBC1` JS/TS `ImportGraphCache` + reusable in-memory reverse-import graphs, Vitest / Vite+ (`vp test`) persistent per-worker runners with `ImportGraph` test scoping and automatic subprocess fallback (`--no-persistent-runner`, `--timeout <seconds>`), incremental `.metrics/mutate/*.edn` checkpointing, and parallel single-write `run-active` worker overlays with symlinked read-only lockfiles in `mutator`.
 
 ## Benchmarks
 

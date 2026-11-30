@@ -229,7 +229,7 @@ fn analyze_files_impl(
             .iter()
             .map(|resolved| source_path(resolved, &root))
             .collect();
-        b.bind_sources(&paths);
+        b.bind_sources_lazy(paths);
     }
     if resolved_files.is_empty() {
         return Vec::new();

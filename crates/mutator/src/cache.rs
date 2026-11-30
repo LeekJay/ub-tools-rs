@@ -14,10 +14,14 @@ use crate::path_util::{resolve_path, to_posix};
 /// Binary cache schema version for `mutator` site inventories.
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// Binary cache schema version for `mutator` JS/TS import specifiers.
+pub const IMPORT_GRAPH_SCHEMA_VERSION: u32 = 1;
+
 /// Maximum number of source files retained in one repository cache file.
 pub const MAX_CACHED_FILES: usize = 25_000;
 
 const TOOL_NAME: &str = "mutator";
+const IMPORT_GRAPH_TOOL_NAME: &str = "mutator-imports";
 const MAX_PREALLOC: usize = 1024;
 
 /// Cached site discovery output and invalidation stamp for one source file.
@@ -241,6 +245,128 @@ impl SiteCache {
     {
         self.merge_and_cap(updates, active_keys, MAX_CACHED_FILES);
         self.save_to(path);
+    }
+}
+
+/// Cached relative import specifiers and modification stamp for one JS/TS source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedImports {
+    pub stamp: FileStamp,
+    pub specifiers: Vec<String>,
+}
+
+/// Persistent per-repository cache of extracted JS/TS relative import specifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportGraphCache {
+    entries: HashMap<String, CachedImports>,
+}
+
+impl ImportGraphCache {
+    /// Create an empty import graph cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a cache from pre-populated entries.
+    pub fn from_entries(entries: HashMap<String, CachedImports>) -> Self {
+        Self { entries }
+    }
+
+    /// Number of cached source files currently stored.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when no cached files are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Cache file path for `root` under the configured `ub_runtime` cache directory.
+    pub fn repo_path(root: &Path) -> PathBuf {
+        runtime_repo_cache_path(IMPORT_GRAPH_TOOL_NAME, IMPORT_GRAPH_SCHEMA_VERSION, root)
+    }
+
+    /// Load the repository import cache for `root`, returning empty on missing or corrupt blobs.
+    pub fn load(root: &Path) -> Self {
+        Self::load_from(&Self::repo_path(root))
+    }
+
+    /// Load an import cache file from `path`, returning empty on missing or corrupt blobs.
+    pub fn load_from(path: &Path) -> Self {
+        load_cache_file(path)
+            .and_then(|bytes| Self::decode(&bytes))
+            .unwrap_or_default()
+    }
+
+    /// Look up cached relative import specifiers if the file stamp matches.
+    pub fn get(&self, rel: &str, stamp: FileStamp) -> Option<&[String]> {
+        let entry = self.entries.get(rel)?;
+        if entry.stamp == stamp {
+            Some(&entry.specifiers)
+        } else {
+            None
+        }
+    }
+
+    /// Insert or replace an entry in memory.
+    pub fn insert(&mut self, rel: String, entry: CachedImports) {
+        self.entries.insert(rel, entry);
+    }
+
+    /// Remove and return a cached entry for zero-copy cache rebuilds.
+    pub fn remove(&mut self, rel: &str) -> Option<CachedImports> {
+        self.entries.remove(rel)
+    }
+
+    /// Decode a `UBC1` binary import-graph blob, validating schema version, bounds, and `is_eof()`.
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let mut dec = CacheDecoder::new(data, IMPORT_GRAPH_SCHEMA_VERSION)?;
+        let count = dec.read_usize()?;
+        if count > MAX_CACHED_FILES {
+            return None;
+        }
+        let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC));
+        for _ in 0..count {
+            let rel = dec.read_str()?.to_string();
+            let stamp = dec.read_stamp()?;
+            let spec_count = dec.read_usize()?;
+            let mut specifiers = Vec::with_capacity(spec_count.min(MAX_PREALLOC));
+            for _ in 0..spec_count {
+                specifiers.push(dec.read_str()?.to_string());
+            }
+            entries.insert(rel, CachedImports { stamp, specifiers });
+        }
+        if !dec.is_eof() {
+            return None;
+        }
+        Some(Self { entries })
+    }
+
+    /// Encode all cached import-specifier entries deterministically.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut keys: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.truncate(MAX_CACHED_FILES);
+
+        let mut enc = CacheEncoder::new();
+        enc.write_usize(keys.len());
+        for key in keys {
+            let entry = &self.entries[key];
+            enc.write_str(key);
+            enc.write_stamp(entry.stamp);
+            enc.write_usize(entry.specifiers.len());
+            for spec in &entry.specifiers {
+                enc.write_str(spec);
+            }
+        }
+        enc.finish(IMPORT_GRAPH_SCHEMA_VERSION)
+    }
+
+    /// Persist the import graph cache atomically to `path`.
+    pub fn save_to(&self, path: &Path) {
+        let bytes = self.encode();
+        save_cache_file(path, &bytes);
     }
 }
 
@@ -484,6 +610,52 @@ mod tests {
                 .get("active/hot.py", stamp, "active/hot.py", "python")
                 .is_some()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_graph_cache_roundtrip_corrupt_and_version_mismatch() {
+        let dir = temp_dir("import_graph_cache");
+        let path = dir.join("imports.cache");
+        let stamp = FileStamp {
+            mtime_ns: 42,
+            size: 128,
+            extra_mtime_ns: 0,
+            extra_size: 0,
+        };
+        let mut cache = ImportGraphCache::new();
+        cache.insert(
+            "src/a.ts".to_string(),
+            CachedImports {
+                stamp,
+                specifiers: vec!["./b".to_string(), "../shared".to_string()],
+            },
+        );
+        cache.insert(
+            "src/empty.ts".to_string(),
+            CachedImports {
+                stamp,
+                specifiers: Vec::new(),
+            },
+        );
+        cache.save_to(&path);
+
+        let loaded = ImportGraphCache::load_from(&path);
+        assert_eq!(loaded, cache);
+        assert_eq!(
+            loaded.get("src/a.ts", stamp),
+            Some(&["./b".to_string(), "../shared".to_string()][..])
+        );
+        assert_eq!(loaded.get("src/empty.ts", stamp), Some(&[][..]));
+        assert!(loaded.get("src/a.ts", FileStamp { size: 129, ..stamp }).is_none());
+
+        // Corrupt blob and mismatched schema version degrade to empty cache cleanly.
+        assert!(ImportGraphCache::decode(b"UBC1\x02\x00\x00\x00bad").is_none());
+        fs::write(&path, b"corrupt").unwrap();
+        assert!(ImportGraphCache::load_from(&path).is_empty());
+
+        let wrong_version = CacheEncoder::new().finish(IMPORT_GRAPH_SCHEMA_VERSION + 1);
+        assert!(ImportGraphCache::decode(&wrong_version).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

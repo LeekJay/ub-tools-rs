@@ -3,13 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::discover::{
     SKIP_DIRS, TEST_DIRS, is_test_file, iter_source_files, language_of, resolve_path, to_posix,
 };
 use super::report::{format_json, format_text, render_edn, write_metrics};
-use super::scan::scan_and_find_duplicates_resolved;
+use super::scan::{scan_and_find_duplicates_resolved, scan_and_find_focused_duplicates_resolved};
 
 pub fn skipped_directory_text() -> String {
     let mut ordered: Vec<&str> = SKIP_DIRS.iter().chain(TEST_DIRS.iter()).copied().collect();
@@ -351,59 +350,8 @@ impl From<ub_runtime::GitCommandError> for GitStatusError {
     }
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitStatusError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|err| GitStatusError {
-            code: 1,
-            message: err.to_string(),
-        })?;
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(1);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let message = if stderr.is_empty() {
-            "git status failed".to_string()
-        } else {
-            stderr
-        };
-        return Err(GitStatusError { code, message });
-    }
-    Ok(output.stdout)
-}
-
 pub fn changed_files(root: &Path) -> Result<Vec<PathBuf>, GitStatusError> {
-    let toplevel_bytes = run_git(root, &["rev-parse", "--show-toplevel"])?;
-    let toplevel_str = String::from_utf8_lossy(&toplevel_bytes).trim().to_string();
-    let toplevel = PathBuf::from(toplevel_str);
-    let status = run_git(
-        root,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    )?;
-    let root_resolved = resolve_path(root);
-    let mut found = Vec::new();
-    for entry in status.split(|&b| b == 0) {
-        if entry.len() <= 3 {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(&entry[3..]);
-        let path = resolve_path(&toplevel.join(rel.as_ref()));
-        if !path.is_file() || !path.starts_with(&root_resolved) {
-            continue;
-        }
-        found.push(path);
-    }
-    Ok(found)
+    ub_runtime::git_changed_files(root).map_err(GitStatusError::from)
 }
 
 pub fn tracked_source(path: &Path, root: Option<&Path>) -> bool {
@@ -477,23 +425,14 @@ fn changed_source_lines(
     Ok(focused)
 }
 
-fn span_overlaps_changed(
-    span: &super::model::Span,
-    focused: &HashMap<String, ub_runtime::ChangedLines>,
-) -> bool {
-    focused
-        .get(&span.file)
-        .is_some_and(|lines| lines.overlaps(span.start_line, span.end_line))
-}
-
-fn write_focus_excluded_info(err: &mut dyn Write, excluded: usize, threshold: f64) {
-    if excluded == 0 {
+fn write_focus_excluded_info(err: &mut dyn Write, untouched_forms: usize) {
+    if untouched_forms == 0 {
         return;
     }
-    let pair_word = if excluded == 1 { "pair" } else { "pairs" };
+    let form_word = if untouched_forms == 1 { "form" } else { "forms" };
     let _ = writeln!(
         err,
-        "[dryer] INFO (non-blocking): {excluded} unchanged legacy duplicate {pair_word} >= {threshold:.2} excluded by --focus-changed."
+        "[dryer] INFO (non-blocking): {untouched_forms} untouched {form_word} skipped from legacy-only pairing by --focus-changed (run full scan for repo-wide legacy duplicates)."
     );
 }
 
@@ -692,24 +631,34 @@ pub fn run_with_writers(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
 
     let _slot = ub_runtime::acquire_global_scan_slot().ok().flatten();
 
-    let (entries_scanned, mut candidates, warnings) = scan_and_find_duplicates_resolved(
-        &files,
-        &root,
-        options.min_lines,
-        options.min_nodes,
-        options.threshold,
-        !options.no_cache,
-    );
+    let (entries_scanned, candidates, warnings, untouched_forms) = match focused_lines {
+        Some(ref focused) => scan_and_find_focused_duplicates_resolved(
+            &files,
+            &root,
+            options.min_lines,
+            options.min_nodes,
+            options.threshold,
+            !options.no_cache,
+            |entry| {
+                focused
+                    .get(&entry.file)
+                    .is_some_and(|lines| lines.overlaps(entry.start_line, entry.end_line))
+            },
+        ),
+        None => {
+            let (scanned, found, warn) = scan_and_find_duplicates_resolved(
+                &files,
+                &root,
+                options.min_lines,
+                options.min_nodes,
+                options.threshold,
+                !options.no_cache,
+            );
+            (scanned, found, warn, 0usize)
+        }
+    };
     for warning in warnings {
         let _ = writeln!(err, "[dryer] WARN: {warning}");
-    }
-    let mut excluded_by_focus = 0usize;
-    if let Some(ref focused) = focused_lines {
-        let before = candidates.len();
-        candidates.retain(|dup| {
-            span_overlaps_changed(&dup.left, focused) || span_overlaps_changed(&dup.right, focused)
-        });
-        excluded_by_focus = before - candidates.len();
     }
     let written_path = if options.no_metrics {
         None
@@ -736,7 +685,7 @@ pub fn run_with_writers(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     if let Some(metrics) = written_path {
         let _ = writeln!(err, "Wrote {}", metrics.display());
     }
-    write_focus_excluded_info(err, excluded_by_focus, options.threshold);
+    write_focus_excluded_info(err, untouched_forms);
     write_dryer_summary(err, &candidates, entries_scanned, options.threshold);
     0
 }
@@ -749,6 +698,8 @@ pub fn run(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -1351,7 +1302,7 @@ mod tests {
         assert_eq!(focus_code, 0);
         assert!(!repo.join(".metrics").exists());
         assert!(
-            focus_err.contains("[dryer] INFO (non-blocking): 1 unchanged legacy duplicate pair"),
+            focus_err.contains("[dryer] INFO (non-blocking): 3 untouched forms skipped from legacy-only pairing by --focus-changed"),
             "stderr was: {focus_err}"
         );
         assert!(
@@ -1359,7 +1310,7 @@ mod tests {
             "stderr was: {focus_err}"
         );
         let info_pos = focus_err
-            .find("[dryer] INFO (non-blocking): 1 unchanged legacy duplicate pair")
+            .find("[dryer] INFO (non-blocking): 3 untouched forms skipped from legacy-only pairing by --focus-changed")
             .unwrap();
         let found_pos = focus_err
             .find("[dryer] FOUND (exit 0, review required): 1 duplicate pair")
@@ -1385,7 +1336,7 @@ mod tests {
             run_fixture_scan(repo, &["--focus-changed", "--base", "HEAD~1", "--json"]);
         assert_eq!(base_code, 0);
         assert!(
-            base_err.contains("[dryer] INFO (non-blocking): 1 unchanged legacy duplicate pair")
+            base_err.contains("[dryer] INFO (non-blocking): 3 untouched forms skipped from legacy-only pairing by --focus-changed")
         );
         let base_val: serde_json::Value = serde_json::from_str(&base_out).unwrap();
         assert_eq!(base_val["summary"]["duplicates"], 1);
@@ -1503,7 +1454,7 @@ def copied_helper(entries, cutoff):
         );
         assert_stderr_order(
             &wt_err,
-            "[dryer] INFO (non-blocking): 1 unchanged legacy duplicate pair",
+            "[dryer] INFO (non-blocking): 3 untouched forms skipped from legacy-only pairing by --focus-changed",
             "[dryer] FOUND (exit 0, review required): 1 duplicate pair",
         );
 
@@ -1517,7 +1468,7 @@ def copied_helper(entries, cutoff):
         assert_eq!(base_val["summary"]["duplicates"], 1);
         assert_stderr_order(
             &base_err,
-            "[dryer] INFO (non-blocking): 1 unchanged legacy duplicate pair",
+            "[dryer] INFO (non-blocking): 3 untouched forms skipped from legacy-only pairing by --focus-changed",
             "[dryer] FOUND (exit 0, review required): 1 duplicate pair",
         );
 
@@ -1531,7 +1482,7 @@ def copied_helper(entries, cutoff):
         assert_eq!(clean_val["summary"]["duplicates"], 0);
         assert_stderr_order(
             &clean_err,
-            "[dryer] INFO (non-blocking): 2 unchanged legacy duplicate pairs",
+            "[dryer] INFO (non-blocking): 4 untouched forms skipped from legacy-only pairing by --focus-changed",
             "[dryer] PASS (exit 0): 0 duplicate pairs",
         );
     }

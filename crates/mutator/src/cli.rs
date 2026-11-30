@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufWriter, Write as IoWrite};
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -609,61 +608,9 @@ impl From<ub_runtime::GitCommandError> for GitStatusError {
     }
 }
 
-fn git_stdout(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitStatusError> {
-    let output = ProcessCommand::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|e| GitStatusError {
-            code: 128,
-            message: e.to_string(),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let message = if stderr.is_empty() {
-            "git status failed".to_string()
-        } else {
-            stderr
-        };
-        return Err(GitStatusError {
-            code: output.status.code().unwrap_or(1),
-            message,
-        });
-    }
-    Ok(output.stdout)
-}
-
 /// Added and modified files under `root`, resolved from `git status -z`.
 pub fn changed_files(root: &Path) -> Result<Vec<PathBuf>, GitStatusError> {
-    let top_bytes = git_stdout(root, &["rev-parse", "--show-toplevel"])?;
-    let toplevel = PathBuf::from(String::from_utf8_lossy(&top_bytes).trim());
-    let status = git_stdout(
-        root,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    )?;
-    let root_resolved = resolve_path(root);
-    let mut found = Vec::new();
-    for entry in status.split(|&b| b == 0) {
-        if entry.len() <= 3 {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(&entry[3..]);
-        let candidate = resolve_path(&toplevel.join(rel.as_ref()));
-        if !candidate.is_file() || !candidate.starts_with(&root_resolved) {
-            continue;
-        }
-        found.push(candidate);
-    }
-    Ok(found)
+    ub_runtime::git_changed_files(root).map_err(GitStatusError::from)
 }
 
 fn split_positionals(root: &Path, args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
@@ -1041,6 +988,13 @@ fn print_scan_text(scanned: &[ScanFileData]) {
     let _ = out.flush();
 }
 
+const SCOPED_CACHE_BYPASS_MAX_FILES: usize = 32;
+
+fn should_bypass_site_cache(options: &Options, file_count: usize) -> bool {
+    let is_changed_scope = options.changed || options.changed_lines;
+    options.no_cache || (is_changed_scope && file_count <= SCOPED_CACHE_BYPASS_MAX_FILES)
+}
+
 fn scan<P: CliProvider + Sync>(
     options: &Options,
     root: &Path,
@@ -1048,7 +1002,7 @@ fn scan<P: CliProvider + Sync>(
     changed_lines: Option<&HashMap<String, ChangedLines>>,
     provider: &P,
 ) -> i32 {
-    let mut session = CacheSession::open(options.no_cache, root);
+    let mut session = CacheSession::open(should_bypass_site_cache(options, files.len()), root);
     let history_index = HistoryIndex::load(root);
     let empty_history = History::default();
     let results: Vec<(FileCacheLookup<'_>, Result<ScanFileData, String>)> = files
@@ -1425,13 +1379,13 @@ fn mutate_files<P: CliProvider + Sync>(
     changed_lines: Option<&HashMap<String, ChangedLines>>,
     provider: &P,
 ) -> i32 {
-    let mut session = CacheSession::open(options.no_cache, root);
+    let mut session = CacheSession::open(should_bypass_site_cache(options, files.len()), root);
     let mut manifests = ManifestStampCache::new();
     let runner = CommandRunner::new(options.verbose);
     let mut baselines = BaselineCache::new();
     let history_index = HistoryIndex::load(root);
     let empty_history = History::default();
-    let mut worker_ctx = WorkerContext::new();
+    let mut worker_ctx = WorkerContext::with_cache(!options.no_cache);
     let mut acc = MutateAccumulator::default();
     let mut misses = Vec::new();
     let mut active_keys = HashSet::with_capacity(files.len());
@@ -1517,6 +1471,7 @@ pub fn run_with<P: CliProvider + Sync>(args: &[String], provider: &P) -> i32 {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::process::Command as ProcessCommand;
 
     use super::*;
 
@@ -2202,5 +2157,18 @@ mod tests {
 
         let s_zero = format_survived_summary(1, 0, 1, 0, 0);
         assert!(s_zero.contains("0 mutants survived"));
+
+        let changed_opts = Options {
+            changed: true,
+            ..Options::default()
+        };
+        assert!(should_bypass_site_cache(
+            &changed_opts,
+            SCOPED_CACHE_BYPASS_MAX_FILES
+        ));
+        assert!(!should_bypass_site_cache(
+            &changed_opts,
+            SCOPED_CACHE_BYPASS_MAX_FILES + 1
+        ));
     }
 }

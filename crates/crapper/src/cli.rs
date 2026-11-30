@@ -1,20 +1,22 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::analyze::{analyze_resolved_files_with_cache, source_path};
-use crate::coverage::{CoverageBundle, load_bundle};
+use crate::coverage::{CoverageBundle, load_bundle_for_languages};
 use crate::discover::{
     CLOJURE_TEST_SUFFIXES, GO_TEST_SUFFIX, JS_TEST_SUFFIXES, SKIP_DIRS, TEST_DIRS,
     VUE_TEST_SUFFIXES, is_test_file, iter_source_files, language_of,
 };
 pub use crate::git_diff::GitError;
-use crate::git_diff::{ChangedLines, changed_scope, entry_overlaps_changes, run_git};
+use crate::git_diff::{ChangedLines, changed_scope, entry_overlaps_changes};
 use crate::metrics::write_metrics;
 use crate::model::Entry;
 use crate::path_util::{resolve_path, to_posix};
 use crate::report::{format_json, format_report};
 use crate::runners::run_coverage;
+
+const SCOPED_CACHE_BYPASS_MAX_FILES: usize = 32;
 
 pub fn help_text() -> String {
     let mut skipped_set: BTreeSet<&str> = SKIP_DIRS.iter().copied().collect();
@@ -290,56 +292,7 @@ pub fn parse_args(args: &[String]) -> Options {
 }
 
 fn changed_files(root: &Path) -> Result<Vec<PathBuf>, GitError> {
-    let (top_code, top_out, top_err) = run_git(root, &["rev-parse", "--show-toplevel"]);
-    if top_code != 0 {
-        let msg = top_err.trim();
-        return Err(GitError {
-            code: top_code,
-            message: if msg.is_empty() {
-                "git status failed".to_string()
-            } else {
-                msg.to_string()
-            },
-        });
-    }
-    let (st_code, st_out, st_err) = run_git(
-        root,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    );
-    if st_code != 0 {
-        let msg = st_err.trim();
-        return Err(GitError {
-            code: st_code,
-            message: if msg.is_empty() {
-                "git status failed".to_string()
-            } else {
-                msg.to_string()
-            },
-        });
-    }
-    let top_text = String::from_utf8_lossy(&top_out).trim().to_string();
-    let top = PathBuf::from(top_text);
-    let limit = resolve_path(root);
-    let mut found = Vec::new();
-    for entry in st_out.split(|&b| b == 0) {
-        if entry.len() < 4 {
-            continue;
-        }
-        let rel_str = String::from_utf8_lossy(&entry[3..]);
-        let path = resolve_path(&top.join(rel_str.as_ref()));
-        if path.is_file() && path.starts_with(&limit) {
-            found.push(path);
-        }
-    }
-    Ok(found)
+    ub_runtime::git_changed_files(root).map_err(GitError::from)
 }
 
 fn positionals(root: &Path, args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
@@ -481,8 +434,9 @@ fn coverage_bundle(options: &Options, root: &Path, files: &[PathBuf]) -> Option<
     if options.no_coverage {
         return None;
     }
+    let languages: HashSet<&str> = files.iter().filter_map(|p| language_of(p)).collect();
     if options.use_existing_coverage {
-        return Some(load_bundle(root));
+        return Some(load_bundle_for_languages(root, &languages));
     }
     let _cov_lock = ub_runtime::acquire_repo_lock(
         "coverage",
@@ -502,7 +456,7 @@ fn coverage_bundle(options: &Options, root: &Path, files: &[PathBuf]) -> Option<
     {
         return Some(CoverageBundle::default());
     }
-    Some(load_bundle(root))
+    Some(load_bundle_for_languages(root, &languages))
 }
 
 fn fn_word(count: usize) -> &'static str {
@@ -678,8 +632,11 @@ pub fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
     let _slot = ub_runtime::acquire_global_scan_slot().ok().flatten();
 
     let mut bundle = coverage_bundle(&options, &root, &files);
+    let is_changed_scope = options.changed || options.changed_functions;
+    let use_cache = !options.no_cache
+        && !(is_changed_scope && files.len() <= SCOPED_CACHE_BYPASS_MAX_FILES);
     let mut entries =
-        analyze_resolved_files_with_cache(&files, &root, bundle.as_mut(), !options.no_cache);
+        analyze_resolved_files_with_cache(&files, &root, bundle.as_mut(), use_cache);
     let mut untouched_over_threshold = 0usize;
     let mut untouched_worst: Option<(String, usize, String, f64)> = None;
     if let Some(ref changed_map) = selection.lines_by_path {
@@ -1396,6 +1353,83 @@ mod tests {
         assert!(
             !nocov_err.contains("coverage report is older than"),
             "--no-coverage must not emit stale warning:\n{nocov_err}"
+        );
+    }
+
+    #[test]
+    fn changed_functions_bypasses_repo_cache_on_small_diffs_while_full_scan_caches() {
+        const SUBPROC: &str = "CRAPPER_TEST_SCOPED_CACHE_SUBPROC";
+        if std::env::var_os(SUBPROC).is_some() {
+            let dir = TestDir::new("scoped-cache-repo");
+            let root = &dir.0;
+            fs::create_dir_all(root.join("src")).unwrap();
+            let app = root.join("src/app.py");
+            fs::write(&app, "def ok(x):\n    return x + 1\n").unwrap();
+
+            let git_ok = |args: &[&str]| {
+                let out = Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .output()
+                    .expect("run git");
+                assert!(out.status.success(), "git {args:?} failed");
+            };
+            git_ok(&["init"]);
+            git_ok(&["config", "user.email", "dev@example.com"]);
+            git_ok(&["config", "user.name", "Dev"]);
+            git_ok(&["add", "-A"]);
+            git_ok(&["commit", "-m", "initial"]);
+
+            fs::write(&app, "def ok(x):\n    return x + 2\n").unwrap();
+            let cache_file = crate::cache::cache_path(&resolve_path(root));
+
+            // Small changed-functions diff skips writing/rewriting the repo cache file.
+            let (changed_code, _, _) = run_fixture_cli(
+                &dir,
+                &["--changed-functions", "--no-coverage", "--json"],
+                "10.0",
+            );
+            assert_eq!(changed_code, 0);
+            assert!(!cache_file.exists());
+
+            // Full scan still creates and populates the cache file, and a later small
+            // `--changed-functions` edit does not rewrite it.
+            let (full_code, _, _) =
+                run_fixture_cli(&dir, &["--no-coverage", "--no-metrics", "--json"], "10.0");
+            assert_eq!(full_code, 0);
+            assert!(cache_file.is_file());
+            let before = fs::read(&cache_file).unwrap();
+
+            fs::write(&app, "def ok(x):\n    return x + 3\n").unwrap();
+            let (changed_after, out_after, _) = run_fixture_cli(
+                &dir,
+                &["--changed-functions", "--no-coverage", "--json"],
+                "10.0",
+            );
+            assert_eq!(changed_after, 0);
+            assert!(out_after.contains("\"ok\""));
+            assert_eq!(fs::read(&cache_file).unwrap(), before);
+            return;
+        }
+
+        let cache_dir = TestDir::new("scoped-cache-dir");
+        let exe = std::env::current_exe().expect("current test exe");
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "cli::tests::changed_functions_bypasses_repo_cache_on_small_diffs_while_full_scan_caches",
+                "--nocapture",
+            ])
+            .env(SUBPROC, "1")
+            .env("UB_TOOLS_CACHE_DIR", &cache_dir.0)
+            .env_remove("UB_TOOLS_NO_CACHE")
+            .output()
+            .expect("spawn scoped-cache subprocess");
+        assert!(
+            out.status.success(),
+            "subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
