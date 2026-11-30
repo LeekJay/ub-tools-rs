@@ -1066,6 +1066,31 @@ struct ProgressTracker<'a> {
 }
 
 impl<'a> ProgressTracker<'a> {
+    fn format_start(
+        file_key: &str,
+        total: usize,
+        count: usize,
+        baseline_seconds: Option<f64>,
+        mode_tag: Option<&str>,
+    ) -> String {
+        let site_word = if total == 1 { "site" } else { "sites" };
+        let worker_word = if count == 1 { "worker" } else { "workers" };
+        match (baseline_seconds, mode_tag) {
+            (Some(base_s), Some(tag)) => format!(
+                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s, {tag})"
+            ),
+            (Some(base_s), None) => format!(
+                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s)"
+            ),
+            (None, Some(tag)) => {
+                format!("[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, {tag})")
+            }
+            (None, None) => {
+                format!("[mutator] START {file_key} ({total} {site_word}, {count} {worker_word})")
+            }
+        }
+    }
+
     fn new(
         file_key: &'a str,
         total: usize,
@@ -1074,22 +1099,10 @@ impl<'a> ProgressTracker<'a> {
         mode_tag: Option<&str>,
         checkpoint: Option<&'a dyn CheckpointSink>,
     ) -> Self {
-        let site_word = if total == 1 { "site" } else { "sites" };
-        let worker_word = if count == 1 { "worker" } else { "workers" };
-        match (baseline_seconds, mode_tag) {
-            (Some(base_s), Some(tag)) => eprintln!(
-                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s, {tag})"
-            ),
-            (Some(base_s), None) => eprintln!(
-                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s)"
-            ),
-            (None, Some(tag)) => eprintln!(
-                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, {tag})"
-            ),
-            (None, None) => eprintln!(
-                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word})"
-            ),
-        }
+        eprintln!(
+            "{}",
+            Self::format_start(file_key, total, count, baseline_seconds, mode_tag)
+        );
         Self {
             file_key,
             total,
@@ -1103,7 +1116,7 @@ impl<'a> ProgressTracker<'a> {
         }
     }
 
-    fn record(&self, site: &Site, outcome: SiteRunOutcome) {
+    fn record_line(&self, site: &Site, outcome: SiteRunOutcome) -> String {
         match outcome.label {
             "KILLED" => {
                 self.killed.fetch_add(1, Ordering::Relaxed);
@@ -1116,7 +1129,7 @@ impl<'a> ProgressTracker<'a> {
             }
         }
         let done = self.completed.fetch_add(1, Ordering::AcqRel) + 1;
-        eprintln!(
+        let line = format!(
             "[mutator] [{done}/{}] {:<8} {}:{} {} ({:.1}s)",
             self.total,
             outcome.label,
@@ -1132,17 +1145,26 @@ impl<'a> ProgressTracker<'a> {
         if let Some(sink) = self.checkpoint {
             sink.record_outcome(&site.mutation_id, &outcome.status);
         }
+        line
     }
 
-    fn finish(self, outcomes: &mut HashMap<String, String>) {
-        eprintln!(
+    fn record(&self, site: &Site, outcome: SiteRunOutcome) {
+        eprintln!("{}", self.record_line(site, outcome));
+    }
+
+    fn finish_summary(&self, elapsed_s: f64) -> String {
+        format!(
             "[mutator] DONE  {} (killed={}, survived={}, timeout={}, elapsed={:.1}s)",
             self.file_key,
             self.killed.load(Ordering::Relaxed),
             self.survived.load(Ordering::Relaxed),
             self.timeout.load(Ordering::Relaxed),
-            self.started.elapsed().as_secs_f64(),
-        );
+            elapsed_s,
+        )
+    }
+
+    fn finish(self, outcomes: &mut HashMap<String, String>) {
+        eprintln!("{}", self.finish_summary(self.started.elapsed().as_secs_f64()));
         for (id, status) in self.results.into_inner().expect("results unwrap") {
             outcomes.insert(id, status);
         }
@@ -2649,6 +2671,7 @@ mod tests {
         .unwrap();
 
         let state_file = root.join("init_seen.txt").to_string_lossy().replace('\\', "/");
+        let boot_log = root.join("boot_log.txt").to_string_lossy().replace('\\', "/");
         let fake_vitest = format!(
             r#"import fs from 'node:fs';
 import path from 'node:path';
@@ -2656,6 +2679,7 @@ import path from 'node:path';
 export async function createVitest(_mode, _cli, overrides) {{
   const root = process.cwd();
   const statePath = {state_path:?};
+  fs.appendFileSync({boot_log:?}, 'boot\n');
   const moduleObj = {{
     moduleId: 'calc.spec.ts',
     _failed: false,
@@ -2708,6 +2732,7 @@ export async function createVitest(_mode, _cli, overrides) {{
 }}
 "#,
             state_path = state_file,
+            boot_log = boot_log,
         );
         std::fs::write(root.join("node_modules").join("vitest").join("node.mjs"), fake_vitest).unwrap();
 
@@ -2726,13 +2751,6 @@ export async function createVitest(_mode, _cli, overrides) {{
             mutation_id: id.into(),
             anchor_line: 1,
         };
-        let sites = vec![
-            make_site("m-kill", "-"),
-            make_site("m-survive", "*"),
-            make_site("m-dirty", "/"),
-            make_site("m-crash", "%"),
-        ];
-
         let cfg = crate::vitest::VitestConfig {
             test_filters: vec!["src/calc.spec.ts".into()],
             filter_source: crate::vitest::FilterSource::ImportGraph,
@@ -2757,6 +2775,45 @@ export async function createVitest(_mode, _cli, overrides) {{
             cwd: root.clone(),
         };
         let importers = HashSet::new();
+
+        // Prebooted slot-0 reuse: clean sites boot Vitest only once (not re-booted by slot 0).
+        let clean_sites = vec![make_site("m-pre-kill", "-"), make_site("m-pre-survive", "*")];
+        let pre_req = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/calc.ts",
+            original,
+            selected: &clean_sites,
+            plan: &plan,
+            importers: &importers,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            checkpoint: None,
+        };
+        let mut pre_baselines = BaselineCache::new();
+        let mut pre_ctx = WorkerContext::new();
+        match execute_file_plan(&pre_req, &FallbackRunner, &mut pre_baselines, &mut pre_ctx) {
+            PlanExecutionOutcome::Completed { outcomes } => {
+                assert_eq!(outcomes.get("m-pre-kill").map(String::as_str), Some("killed"));
+                assert_eq!(outcomes.get("m-pre-survive").map(String::as_str), Some("survived"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("boot_log.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "slot 0 should reuse prebooted worker instead of spawning a duplicate session"
+        );
+
+        let sites = vec![
+            make_site("m-kill", "-"),
+            make_site("m-survive", "*"),
+            make_site("m-dirty", "/"),
+            make_site("m-crash", "%"),
+        ];
         let req = FileExecutionRequest {
             root: &root,
             source: &src_path,
@@ -2779,6 +2836,67 @@ export async function createVitest(_mode, _cli, overrides) {{
                 assert_eq!(outcomes.get("m-crash").map(String::as_str), Some("killed"));
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Disabled persistent cwd skips persistent worker boot even when runner allows it.
+        struct SubprocessSurvivesRunner;
+        impl Runner for SubprocessSurvivesRunner {
+            fn is_verbose(&self) -> bool { false }
+            fn allows_persistent_sessions(&self) -> bool { true }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> CommandResult {
+                CommandResult { code: 0, timed_out: false, seconds: 0.01, output: String::new() }
+            }
+        }
+        let two_crash_sites = vec![
+            make_site("m-c1", "%"),
+            make_site("m-c2", "%"),
+            make_site("m-still-persistent", "-"),
+        ];
+        let crash_req = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/calc.ts",
+            original,
+            selected: &two_crash_sites,
+            plan: &plan,
+            importers: &importers,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            checkpoint: None,
+        };
+        match execute_file_plan(&crash_req, &SubprocessSurvivesRunner, &mut BaselineCache::new(), &mut WorkerContext::new()) {
+            PlanExecutionOutcome::Completed { outcomes } => {
+                assert_eq!(
+                    outcomes.get("m-still-persistent").map(String::as_str),
+                    Some("killed"),
+                    "slot restarts must start at 0 so 2 crashes stay within MAX_CRASH_RESTARTS (2)"
+                );
+            }
+            other => panic!("expected Completed after 2 crashes, got {other:?}"),
+        }
+        pre_ctx.disable_persistent(root.clone());
+        let disabled_sites = vec![make_site("m-disabled-cwd", "-")];
+        let disabled_req = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/calc.ts",
+            original,
+            selected: &disabled_sites,
+            plan: &plan,
+            importers: &importers,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            checkpoint: None,
+        };
+        match execute_file_plan(&disabled_req, &SubprocessSurvivesRunner, &mut BaselineCache::new(), &mut pre_ctx) {
+            PlanExecutionOutcome::Completed { outcomes } => {
+                assert_eq!(
+                    outcomes.get("m-disabled-cwd").map(String::as_str),
+                    Some("survived"),
+                    "disabled persistent cwd should use subprocess fallback (code 0 -> survived) instead of persistent Vitest"
+                );
+            }
+            other => panic!("expected subprocess fallback Completed, got {other:?}"),
         }
 
         // Second run hits BaselineCache (worker: None) and spawns via ensure_worker + widen.
@@ -2864,6 +2982,23 @@ export async function createVitest(_mode, _cli, overrides) {{
             classify_baseline_outcome(
                 Ok(VitestRunOutcome::Completed {
                     passed: false,
+                    seconds: 0.9,
+                    failed_tests: 1,
+                    dirty: false,
+                    output_tail: "one".into(),
+                }),
+                key.clone(),
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::CloseAndReturn(BaselineProbe::TestFailed { .. })
+        ));
+        assert_eq!(baselines.get(&key).map(|entry| entry.0), Some(false));
+        assert!(matches!(
+            classify_baseline_outcome(
+                Ok(VitestRunOutcome::Completed {
+                    passed: false,
                     seconds: 0.4,
                     failed_tests: 0,
                     dirty: true,
@@ -2933,5 +3068,253 @@ export async function createVitest(_mode, _cli, overrides) {{
         assert_eq!(timeout_outcome.status, "killed");
         assert_eq!(timeout_outcome.label, "TIMEOUT");
         assert!((timeout_outcome.seconds - 3.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn progress_tracker_read_configs_extra_config_and_baseline_cache_work() {
+        let tmp = temp_dir("configs_progress_baseline");
+        let root = tmp.join("root");
+        let base = tmp.join("run");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+        std::fs::write(root.join("vitest.config.ts"), "export default {}").unwrap();
+        std::fs::write(root.join("vitest.custom.mts"), "export default { custom: true }").unwrap();
+        std::fs::write(root.join("src/app.ts"), "export const x = 1;").unwrap();
+
+        let cfg_names: Vec<String> = read_configs(&root, "vitest.config.ts")
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(cfg_names, vec!["package.json".to_string()]);
+
+        let importers = HashSet::new();
+        let workers = create_workers_with_extras(&WorkerOverlaySpec {
+            base: &base,
+            root_resolved: &root,
+            relative: "src/app.ts",
+            original: b"export const x = 1;",
+            count: 1,
+            importers: &importers,
+            cwd: &root,
+            extra_config: Some("vitest.custom.mts"),
+        })
+        .unwrap();
+        let custom_copy = workers[0].join("vitest.custom.mts");
+        let custom_meta = std::fs::symlink_metadata(&custom_copy).unwrap();
+        assert!(custom_meta.is_file() && !custom_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&custom_copy).unwrap(),
+            "export default { custom: true }"
+        );
+
+        assert_eq!(
+            ProgressTracker::format_start("a.ts", 1, 1, Some(1.2), Some("p")),
+            "[mutator] START a.ts (1 site, 1 worker, baseline 1.2s, p)"
+        );
+        assert_eq!(
+            ProgressTracker::format_start("a.ts", 2, 2, Some(1.2), None),
+            "[mutator] START a.ts (2 sites, 2 workers, baseline 1.2s)"
+        );
+        assert_eq!(
+            ProgressTracker::format_start("a.ts", 2, 1, None, Some("p")),
+            "[mutator] START a.ts (2 sites, 1 worker, p)"
+        );
+        assert_eq!(
+            ProgressTracker::format_start("a.ts", 2, 2, None, None),
+            "[mutator] START a.ts (2 sites, 2 workers)"
+        );
+
+        let tracker = ProgressTracker::new("a.ts", 3, 1, None, None, None);
+        assert_eq!(tracker.completed.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.killed.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.survived.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.timeout.load(Ordering::Relaxed), 0);
+
+        let mk_site = |id: &str, line: usize| Site {
+            file: "a.ts".into(),
+            namespace: "a".into(),
+            form_id: "f".into(),
+            name: "f".into(),
+            line,
+            start: 0,
+            end: 1,
+            original: "1".into(),
+            mutant: "0".into(),
+            category: "literal".into(),
+            mutation_id: id.into(),
+            anchor_line: line,
+        };
+        assert!(tracker
+            .record_line(&mk_site("m1", 1), SiteRunOutcome { status: "killed".into(), label: "KILLED", seconds: 0.1 })
+            .starts_with("[mutator] [1/3] KILLED"));
+        assert!(tracker
+            .record_line(&mk_site("m2", 2), SiteRunOutcome { status: "killed".into(), label: "TIMEOUT", seconds: 0.2 })
+            .starts_with("[mutator] [2/3] TIMEOUT"));
+        assert!(tracker
+            .record_line(&mk_site("m3", 3), SiteRunOutcome { status: "survived".into(), label: "SURVIVED", seconds: 0.3 })
+            .starts_with("[mutator] [3/3] SURVIVED"));
+        assert_eq!(tracker.completed.load(Ordering::Relaxed), 3);
+        assert_eq!(tracker.killed.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.timeout.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.survived.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            tracker.finish_summary(0.5),
+            "[mutator] DONE  a.ts (killed=1, survived=1, timeout=1, elapsed=0.5s)"
+        );
+        let mut recorded = HashMap::new();
+        tracker.finish(&mut recorded);
+        assert_eq!(recorded.get("m1").map(String::as_str), Some("killed"));
+        assert_eq!(recorded.get("m2").map(String::as_str), Some("killed"));
+        assert_eq!(recorded.get("m3").map(String::as_str), Some("survived"));
+
+        struct FailingBaselineRunner(AtomicUsize);
+        impl Runner for FailingBaselineRunner {
+            fn is_verbose(&self) -> bool { false }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> CommandResult {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                CommandResult {
+                    code: 1,
+                    timed_out: false,
+                    seconds: 0.25,
+                    output: "fail line".into(),
+                }
+            }
+        }
+        let runner = FailingBaselineRunner(AtomicUsize::new(0));
+        let cmd = Command::Argv(vec!["pytest".into()]);
+        let key = (crate::runner::command_key(&cmd), root.to_string_lossy().into_owned());
+        let mut baselines = BaselineCache::new();
+        let (ok1, _, tail1) = resolve_subprocess_baseline(&mut baselines, key.clone(), &runner, &cmd, &root);
+        let (ok2, _, tail2) = resolve_subprocess_baseline(&mut baselines, key, &runner, &cmd, &root);
+        assert!(!ok1 && !ok2);
+        assert_eq!(tail1, "fail line");
+        assert_eq!(tail2, "fail line");
+        assert_eq!(runner.0.load(Ordering::Acquire), 1);
+
+        let missing_driver = tmp.join("missing_driver.mjs");
+        let import_cfg = VitestConfig {
+            test_filters: vec!["src/app.spec.ts".into()],
+            filter_source: FilterSource::ImportGraph,
+            related_source: Some("src/app.ts".into()),
+            launcher: crate::vitest::VitestLauncher::VitePlus,
+            config_file: None,
+            projects: Vec::new(),
+            test_name_pattern: None,
+            environment: None,
+            pool: None,
+            isolate: None,
+            globals: None,
+            dir: None,
+            vitest_root: None,
+            pass_with_no_tests: false,
+            test_timeout_ms: None,
+        };
+        let explicit_cfg = VitestConfig {
+            filter_source: FilterSource::Explicit,
+            ..import_cfg.clone()
+        };
+        let fb = Command::Argv(vec!["vp".into(), "test".into()]);
+        assert!(matches!(
+            probe_vitest_baseline(
+                &missing_driver,
+                &root,
+                &root,
+                (vec!["spawn_err".into()], "cwd".into()),
+                &import_cfg,
+                &fb,
+                &fb,
+                5.0,
+                false,
+                &mut BaselineCache::new(),
+            ),
+            BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, .. }
+        ));
+
+        let fail_widen_driver = tmp.join("fail_widen_driver.mjs");
+        std::fs::write(
+            &fail_widen_driver,
+            r#"import readline from 'node:readline';
+const sentinel = process.env.MUTATOR_VITEST_SENTINEL || '';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.op === 'init') {
+    process.stdout.write(sentinel + JSON.stringify({ v: 1, id: m.id, ok: true, kind: 'no_specs' }) + '\n');
+  } else if (m.op === 'widen') {
+    process.stdout.write(sentinel + JSON.stringify({ v: 1, id: m.id, ok: false, kind: 'error', error: 'widen boom' }) + '\n');
+  } else if (m.op === 'close') {
+    process.stdout.write(sentinel + JSON.stringify({ v: 1, id: m.id, ok: true, kind: 'closed' }) + '\n');
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            probe_vitest_baseline(
+                &fail_widen_driver,
+                &root,
+                &root,
+                (vec!["widen_err".into()], "cwd".into()),
+                &import_cfg,
+                &fb,
+                &fb,
+                5.0,
+                false,
+                &mut BaselineCache::new(),
+            ),
+            BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, reason, .. }
+                if reason.contains("widen boom")
+        ));
+        assert!(matches!(
+            probe_vitest_baseline(
+                &fail_widen_driver,
+                &root,
+                &root,
+                (vec!["explicit_no_specs".into()], "cwd".into()),
+                &explicit_cfg,
+                &fb,
+                &fb,
+                5.0,
+                false,
+                &mut BaselineCache::new(),
+            ),
+            BaselineProbe::FallbackToSubprocess { record_cwd_disable: false, .. }
+        ));
+
+        let mut slot = PersistentSlot {
+            driver_path: fail_widen_driver.clone(),
+            worker_root: root.clone(),
+            work_dir: root.clone(),
+            config: import_cfg,
+            fallback: fb.clone(),
+            unfiltered_fallback: fb,
+            boot_timeout: 5.0,
+            mutant_timeout: 5.0,
+            verbose: false,
+            worker: None,
+            restarts: 0,
+            fallen_back: false,
+        };
+        let widen_worker = match VitestWorker::spawn(&fail_widen_driver, &root, &root, &slot.config, 5.0, false).unwrap() {
+            SpawnOutcome::NoSpecs(w) => w,
+            SpawnOutcome::Ready(_) => panic!("expected NoSpecs"),
+        };
+        assert!(slot.widen_after_no_specs(widen_worker).is_err());
+
+        for expect_fallback in [false, false, true] {
+            assert!(slot
+                .handle_mutant_run_result(Err(crate::vitest::VitestDriverError::InitFailed {
+                    reason: "boom".into(),
+                    output_tail: String::new(),
+                }))
+                .is_none());
+            assert_eq!(slot.fallen_back, expect_fallback);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

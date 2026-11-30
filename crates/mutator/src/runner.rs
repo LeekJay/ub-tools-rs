@@ -70,12 +70,9 @@ pub enum Command {
 pub(crate) fn command_key(command: &Command) -> Vec<String> {
     match command {
         Command::Shell(s) => vec!["sh".to_string(), s.clone()],
-        Command::Argv(args) => {
-            let mut key = Vec::with_capacity(args.len() + 1);
-            key.push("argv".to_string());
-            key.extend(args.iter().cloned());
-            key
-        }
+        Command::Argv(args) => std::iter::once("argv".to_string())
+            .chain(args.iter().cloned())
+            .collect(),
     }
 }
 
@@ -327,14 +324,16 @@ pub(crate) fn which_program(name: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_comspec() -> OsString {
-    std::env::var_os("ComSpec")
+fn resolve_windows_comspec(comspec: Option<OsString>, system_root: Option<OsString>) -> OsString {
+    comspec
         .filter(|v| !v.is_empty())
-        .or_else(|| {
-            std::env::var_os("SystemRoot")
-                .map(|root| PathBuf::from(root).join("System32").join("cmd.exe").into())
-        })
+        .or_else(|| system_root.map(|root| PathBuf::from(root).join("System32").join("cmd.exe").into()))
         .unwrap_or_else(|| OsString::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn windows_comspec() -> OsString {
+    resolve_windows_comspec(std::env::var_os("ComSpec"), std::env::var_os("SystemRoot"))
 }
 
 #[cfg(windows)]
@@ -387,23 +386,26 @@ fn build_process_command(command: &Command, cwd: &Path) -> ProcessCommand {
     }
 }
 
-pub(crate) fn reap_bounded(child: &mut Child, max_wait: Duration) {
+fn reap_bounded_with<E>(max_wait: Duration, mut try_exited: impl FnMut() -> Result<bool, E>) {
     let deadline = Instant::now() + max_wait;
     let mut sleep_ms = 2u64;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+        match try_exited() {
+            Ok(true) | Err(_) => return,
+            Ok(false) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return;
                 }
-                let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(Duration::from_millis(sleep_ms)));
                 sleep_ms = (sleep_ms * 2).min(20);
             }
         }
     }
+}
+
+pub(crate) fn reap_bounded(child: &mut Child, max_wait: Duration) {
+    reap_bounded_with(max_wait, || child.try_wait().map(|status| status.is_some()));
 }
 
 fn wait_with_timeout(child: &mut Child, timeout: Option<f64>) -> (i32, bool) {
@@ -446,10 +448,10 @@ struct PipeCapture {
     reader_thread: std::thread::JoinHandle<()>,
 }
 
-fn spawn_pipe_capture(mut reader: std::io::PipeReader) -> PipeCapture {
+fn spawn_pipe_capture_with_limit(mut reader: std::io::PipeReader, limit: usize) -> PipeCapture {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let bytes_ref = Arc::clone(&bytes);
-    let (eof_tx, eof_rx) = mpsc::sync_channel::<()>(1);
+    let (eof_tx, eof_rx) = mpsc::channel::<()>();
     let reader_thread = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         loop {
@@ -457,10 +459,8 @@ fn spawn_pipe_capture(mut reader: std::io::PipeReader) -> PipeCapture {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let mut guard = bytes_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.len() < OUTPUT_CAPTURE_LIMIT_BYTES {
-                        let room = OUTPUT_CAPTURE_LIMIT_BYTES - guard.len();
-                        guard.extend_from_slice(&chunk[..n.min(room)]);
-                    }
+                    let room = limit.saturating_sub(guard.len());
+                    guard.extend_from_slice(&chunk[..n.min(room)]);
                 }
             }
         }
@@ -473,7 +473,11 @@ fn spawn_pipe_capture(mut reader: std::io::PipeReader) -> PipeCapture {
     }
 }
 
-fn finish_pipe_capture(capture: PipeCapture, child: &mut Child, timed_out: bool) -> String {
+fn spawn_pipe_capture(reader: std::io::PipeReader) -> PipeCapture {
+    spawn_pipe_capture_with_limit(reader, OUTPUT_CAPTURE_LIMIT_BYTES)
+}
+
+fn finish_pipe_capture(capture: PipeCapture, child: &mut Child, timed_out: bool) -> (String, bool) {
     let PipeCapture {
         bytes,
         eof_rx,
@@ -504,7 +508,7 @@ fn finish_pipe_capture(capture: PipeCapture, child: &mut Child, timed_out: bool)
         drop(reader_thread);
     }
     let snapshot = bytes.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    String::from_utf8_lossy(&snapshot).into_owned()
+    (String::from_utf8_lossy(&snapshot).into_owned(), drained)
 }
 
 /// Trait abstracting test execution for `workers` and `engine` unit testing.
@@ -593,7 +597,7 @@ impl Runner for CommandRunner {
 
         let capture = spawn_pipe_capture(reader);
         let (code, timed_out) = wait_with_timeout(&mut child, timeout);
-        let output = finish_pipe_capture(capture, &mut child, timed_out);
+        let (output, _drained) = finish_pipe_capture(capture, &mut child, timed_out);
         CommandResult {
             code,
             timed_out,
@@ -1196,5 +1200,117 @@ mod tests {
             result.seconds
         );
         let _ = std::fs::remove_dir_all(&worker);
+    }
+
+    #[test]
+    fn runner_edge_helpers_and_pipe_capture_bounds_work() {
+        use std::ffi::OsString;
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        struct DummyRunner;
+        impl Runner for DummyRunner {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+
+            fn run(&self, _command: &Command, _cwd: &Path, _timeout: Option<f64>) -> CommandResult {
+                unreachable!()
+            }
+        }
+
+        assert_eq!(
+            command_key(&Command::Shell("echo hi".into())),
+            vec!["sh".to_string(), "echo hi".to_string()]
+        );
+        assert_eq!(
+            command_key(&Command::Argv(vec!["node".into(), "-v".into()])),
+            vec!["argv".to_string(), "node".to_string(), "-v".to_string()]
+        );
+        assert!(!DummyRunner.allows_persistent_sessions());
+        assert!(CommandRunner::new(false).allows_persistent_sessions());
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_windows_comspec(
+                    Some(OsString::from("")),
+                    Some(OsString::from(r"C:\Win")),
+                ),
+                OsString::from(r"C:\Win\System32\cmd.exe")
+            );
+            assert_eq!(
+                resolve_windows_comspec(
+                    Some(OsString::from(r"C:\Custom\cmd.exe")),
+                    Some(OsString::from(r"C:\Win")),
+                ),
+                OsString::from(r"C:\Custom\cmd.exe")
+            );
+            assert_eq!(resolve_windows_comspec(None, None), OsString::from("cmd.exe"));
+            assert!(is_windows_batch_shim(Path::new("tool.CMD")));
+            assert!(is_windows_batch_shim(Path::new("tool.bat")));
+            assert!(!is_windows_batch_shim(Path::new("tool.exe")));
+        }
+
+        let mut polls = 0usize;
+        let poll_started = Instant::now();
+        reap_bounded_with(Duration::from_millis(80), || {
+            polls += 1;
+            Ok::<bool, ()>(false)
+        });
+        assert!(poll_started.elapsed() >= Duration::from_millis(40));
+        assert!(
+            (2..=15).contains(&polls),
+            "exponential backoff should stay bounded without busy-spinning, saw {polls} polls"
+        );
+
+        let mut ok_polls = 0usize;
+        reap_bounded_with(Duration::from_millis(80), || {
+            ok_polls += 1;
+            Ok::<bool, ()>(ok_polls >= 2)
+        });
+        assert_eq!(ok_polls, 2);
+
+        let mut err_polls = 0usize;
+        reap_bounded_with(Duration::from_millis(80), || {
+            err_polls += 1;
+            Err::<bool, ()>(())
+        });
+        assert_eq!(err_polls, 1);
+
+        let mut sleepy_child = ProcessCommand::new(fallback_python())
+            .args(["-c", "import time; time.sleep(5)"])
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        reap_bounded(&mut sleepy_child, Duration::from_millis(80));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(sleepy_child.try_wait().unwrap().is_none());
+        let _ = sleepy_child.kill();
+        let _ = sleepy_child.wait();
+
+        let (rx_small, mut tx_small) = std::io::pipe().unwrap();
+        tx_small.write_all(b"a").unwrap();
+        drop(tx_small);
+        let mut quick_child = ProcessCommand::new(fallback_python())
+            .args(["-c", "pass"])
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            finish_pipe_capture(spawn_pipe_capture_with_limit(rx_small, 10), &mut quick_child, false),
+            ("a".to_string(), true)
+        );
+
+        let (rx_capped, mut tx_capped) = std::io::pipe().unwrap();
+        tx_capped.write_all(&[b'x'; 20]).unwrap();
+        drop(tx_capped);
+        let mut quick_child2 = ProcessCommand::new(fallback_python())
+            .args(["-c", "pass"])
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            finish_pipe_capture(spawn_pipe_capture_with_limit(rx_capped, 10), &mut quick_child2, true),
+            ("xxxxxxxxxx".to_string(), true)
+        );
     }
 }

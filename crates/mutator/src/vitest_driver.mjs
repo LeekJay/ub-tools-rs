@@ -8,20 +8,22 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const SENTINEL = process.env.MUTATOR_VITEST_SENTINEL || '__MUTATOR_VITEST_IPC__ ';
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 
+const defaultExit = (code) => process.exit(code);
+
 let ipcWrite = rawStdoutWrite;
-let exitFn = (code) => process.exit(code);
+let exitFn = defaultExit;
 let vitest = null;
 let specs = [];
 let workerCwd = process.cwd();
 let closing = false;
 let queue = Promise.resolve();
 
-function setIpcWriter(fn) {
-  ipcWrite = fn || rawStdoutWrite;
+function setIpcWriter(fn = rawStdoutWrite) {
+  ipcWrite = fn;
 }
 
-function setExitHandler(fn) {
-  exitFn = fn || ((code) => process.exit(code));
+function setExitHandler(fn = defaultExit) {
+  exitFn = fn;
 }
 
 function resetDriverState() {
@@ -42,9 +44,7 @@ function toPosix(value) {
 }
 
 function trimTail(lines, maxBytes = 4096) {
-  const joined = lines.filter(Boolean).join('\n');
-  if (joined.length <= maxBytes) return joined;
-  return joined.slice(joined.length - maxBytes);
+  return lines.filter(Boolean).join('\n').slice(-maxBytes);
 }
 
 function errorText(err) {
@@ -322,7 +322,6 @@ function findFailingModuleId(testModules) {
 }
 
 function promoteFailingSpec(specList, testModules) {
-  if (specList.length <= 1) return;
   const failingId = findFailingModuleId(testModules);
   if (!failingId) return;
   const idx = specList.findIndex((s) => s.moduleId === failingId);

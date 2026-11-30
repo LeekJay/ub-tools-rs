@@ -389,12 +389,13 @@ fn parse_positive_float(raw: &str, option: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn env_no_persistent_runner() -> bool {
-    let Ok(raw) = std::env::var("UB_TOOLS_NO_PERSISTENT_RUNNER") else {
-        return false;
-    };
+fn env_flag_truthy(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+fn env_no_persistent_runner() -> bool {
+    std::env::var("UB_TOOLS_NO_PERSISTENT_RUNNER").is_ok_and(|raw| env_flag_truthy(&raw))
 }
 
 fn help_error(msg: impl AsRef<str>, help: &str) -> Options {
@@ -487,14 +488,14 @@ fn apply_timeout_numeric_value(options: &mut Options, arg: &str, raw: &str) -> R
     Ok(true)
 }
 
-fn apply_count_numeric_value(options: &mut Options, arg: &str, raw: &str) -> Result<bool, String> {
+fn apply_count_numeric_value(options: &mut Options, arg: &str, raw: &str) -> Result<(), String> {
     match arg {
         "--mutation-warning" => options.mutation_warning = parse_mutation_warning(raw)?,
         "--max-workers" => options.max_workers = Some(parse_workers(raw)?),
         "--lines" => options.lines = Some(parse_lines(raw)?),
-        _ => return Ok(false),
+        _ => {}
     }
-    Ok(true)
+    Ok(())
 }
 
 fn apply_cli_numeric_flag(
@@ -1348,6 +1349,32 @@ fn emit_mutate_output(options: &Options, acc: &MutateAccumulator) {
     log_written_paths(&acc.written, &mut std::io::stderr());
 }
 
+fn format_survived_summary(
+    run_killed: usize,
+    run_survived: usize,
+    total_killed: usize,
+    total_survived: usize,
+    total_uncovered: usize,
+) -> String {
+    let carried_survived = total_survived.saturating_sub(run_survived);
+    let run_word = mutant_word(run_survived);
+    let cf_word = mutant_word(carried_survived);
+    if run_survived == 0 && carried_survived > 0 {
+        let rk_word = mutant_word(run_killed);
+        format!(
+            "[mutator] FAIL (exit 3): this run killed {run_killed}/{run_killed} executed {rk_word} (0 survived); {carried_survived} carried-forward {cf_word} from prior .metrics/mutate snapshots caused exit 3 (total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered})."
+        )
+    } else if carried_survived > 0 {
+        format!(
+            "[mutator] FAIL (exit 3): this run had {run_survived} {run_word} survive (this run: killed={run_killed}, survived={run_survived}; plus {carried_survived} carried-forward {cf_word}; total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
+        )
+    } else {
+        format!(
+            "[mutator] FAIL (exit 3): {run_survived} {run_word} survived (killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
+        )
+    }
+}
+
 fn log_survived_summary(
     run_killed: usize,
     run_survived: usize,
@@ -1355,23 +1382,16 @@ fn log_survived_summary(
     total_survived: usize,
     total_uncovered: usize,
 ) {
-    let carried_survived = total_survived.saturating_sub(run_survived);
-    let run_word = mutant_word(run_survived);
-    let cf_word = mutant_word(carried_survived);
-    if run_survived == 0 && carried_survived > 0 {
-        let rk_word = mutant_word(run_killed);
-        eprintln!(
-            "[mutator] FAIL (exit 3): this run killed {run_killed}/{run_killed} executed {rk_word} (0 survived); {carried_survived} carried-forward {cf_word} from prior .metrics/mutate snapshots caused exit 3 (total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered})."
-        );
-    } else if carried_survived > 0 {
-        eprintln!(
-            "[mutator] FAIL (exit 3): this run had {run_survived} {run_word} survive (this run: killed={run_killed}, survived={run_survived}; plus {carried_survived} carried-forward {cf_word}; total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
-        );
-    } else {
-        eprintln!(
-            "[mutator] FAIL (exit 3): {run_survived} {run_word} survived (killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
-        );
-    }
+    eprintln!(
+        "{}",
+        format_survived_summary(
+            run_killed,
+            run_survived,
+            total_killed,
+            total_survived,
+            total_uncovered,
+        )
+    );
 }
 
 fn log_mutate_summary(acc: &MutateAccumulator) {
@@ -2067,5 +2087,120 @@ mod tests {
             many_str,
             "[mutator] Wrote 4 metrics files under .metrics/mutate/ (first: a.edn).\n"
         );
+    }
+
+    #[test]
+    fn cli_helper_guards_cache_miss_and_survived_summary_work() {
+        let defaults = Options::default();
+        assert!(!defaults.no_persistent_runner);
+        if std::env::var_os("UB_TOOLS_NO_PERSISTENT_RUNNER").is_none() {
+            assert!(!parse_args_with_help(&[], "").no_persistent_runner);
+        }
+
+        for raw in [" 1 ", "TRUE", "yes"] {
+            assert!(env_flag_truthy(raw), "expected truthy for {raw:?}");
+        }
+        for raw in ["0", "", "false", "no"] {
+            assert!(!env_flag_truthy(raw), "expected falsy for {raw:?}");
+        }
+
+        let mut opts = Options::default();
+        assert_eq!(apply_timeout_numeric_value(&mut opts, "--timeout", "5"), Ok(true));
+        assert_eq!(opts.timeout, Some(5.0));
+        assert_eq!(
+            apply_timeout_numeric_value(&mut opts, "--timeout-factor", "2"),
+            Ok(true)
+        );
+        assert_eq!(opts.timeout_factor, 2.0);
+        assert_eq!(apply_timeout_numeric_value(&mut opts, "--lines", "1"), Ok(false));
+
+        let stamp = FileStamp {
+            mtime_ns: 1,
+            size: 1,
+            extra_mtime_ns: 0,
+            extra_size: 0,
+        };
+        fn make_lookup(cached: Option<&[Site]>, stamp: FileStamp) -> FileCacheLookup<'_> {
+            FileCacheLookup {
+                canonical_key: "src/demo.py".into(),
+                file_key: Some("src/demo.py".into()),
+                language: "python",
+                stamp: Some(stamp),
+                cached_sites: cached,
+            }
+        }
+        let disabled = CacheSession {
+            path: None,
+            cache: SiteCache::default(),
+        };
+        let enabled = CacheSession {
+            path: Some(PathBuf::from("c")),
+            cache: SiteCache::default(),
+        };
+
+        let mut misses = Vec::new();
+        push_cache_miss(
+            &disabled,
+            make_lookup(None, stamp),
+            &RunResult::default(),
+            &mut misses,
+        );
+        assert!(misses.is_empty());
+
+        push_cache_miss(
+            &enabled,
+            make_lookup(Some(&[]), stamp),
+            &RunResult::default(),
+            &mut misses,
+        );
+        assert!(misses.is_empty());
+
+        let skipped = RunResult {
+            skipped: "skip".into(),
+            ..Default::default()
+        };
+        push_cache_miss(&enabled, make_lookup(None, stamp), &skipped, &mut misses);
+        assert!(misses.is_empty());
+
+        let failed = RunResult {
+            baseline_failed: true,
+            ..Default::default()
+        };
+        push_cache_miss(&enabled, make_lookup(None, stamp), &failed, &mut misses);
+        assert!(misses.is_empty());
+
+        push_cache_miss(
+            &enabled,
+            make_lookup(None, stamp),
+            &RunResult::default(),
+            &mut misses,
+        );
+        assert_eq!(misses.len(), 1);
+
+        assert_eq!(mutant_word(1), "mutant");
+        assert_eq!(mutant_word(0), "mutants");
+        assert_eq!(mutant_word(2), "mutants");
+
+        let s_cf_one = format_survived_summary(1, 0, 1, 1, 0);
+        assert!(s_cf_one.contains("1/1 executed mutant (0 survived)"));
+        assert!(s_cf_one.contains("1 carried-forward mutant from prior"));
+
+        let s_cf_many = format_survived_summary(2, 0, 4, 2, 0);
+        assert!(s_cf_many.contains("2/2 executed mutants (0 survived)"));
+        assert!(s_cf_many.contains("2 carried-forward mutants from prior"));
+
+        let s_both = format_survived_summary(1, 1, 3, 2, 1);
+        assert!(s_both.contains("had 1 mutant survive"));
+        assert!(s_both.contains("plus 1 carried-forward mutant;"));
+
+        let s_run_one = format_survived_summary(1, 1, 2, 1, 0);
+        assert!(s_run_one.contains("1 mutant survived"));
+        assert!(!s_run_one.contains("carried-forward"));
+
+        let s_run_many = format_survived_summary(1, 2, 3, 2, 0);
+        assert!(s_run_many.contains("2 mutants survived"));
+
+        let s_zero = format_survived_summary(1, 0, 1, 0, 0);
+        assert!(s_zero.contains("0 mutants survived"));
     }
 }

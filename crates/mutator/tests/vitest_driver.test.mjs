@@ -50,6 +50,7 @@ test('toPosix, trimTail, errorText, send, and isDirectEntry cover basic helpers'
 
   assert.equal(toPosix('a\\b\\c.ts'), 'a/b/c.ts');
   assert.equal(trimTail(['one', '', 'two'], 50), 'one\ntwo');
+  assert.equal(trimTail(['abcde'], 5), 'abcde');
   assert.equal(trimTail(['abcdef', 'ghijkl'], 5), 'hijkl');
 
   assert.equal(errorText(null), '');
@@ -58,17 +59,30 @@ test('toPosix, trimTail, errorText, send, and isDirectEntry cover basic helpers'
   assert.equal(errorText(42), '42');
   assert.equal(isDirectEntry(), false);
 
+  const driverPath = path.resolve('crates/mutator/src/vitest_driver.mjs');
+  const driverFile = fs.existsSync(driverPath)
+    ? driverPath
+    : path.resolve('src/vitest_driver.mjs');
+  const swappedCase = driverFile.replace(/[a-zA-Z]/g, (c) =>
+    c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+  );
   const origArgv1 = process.argv[1];
   try {
     process.argv[1] = '';
     assert.equal(isDirectEntry(), false);
+    process.argv[1] = driverFile;
+    assert.equal(isDirectEntry(), true);
+    if (process.platform === 'win32') {
+      process.argv[1] = swappedCase;
+      assert.equal(isDirectEntry(), true);
+    }
   } finally {
     process.argv[1] = origArgv1;
+    setIpcWriter();
   }
-  setIpcWriter(null);
 });
 
-test('buildCliOptions maps optional, boolean, and related fields', () => {
+test('buildCliOptions maps defaults, optional, boolean, and related fields', () => {
   const full = buildCliOptions({
     relatedSource: 'src/a.ts',
     filters: [],
@@ -86,6 +100,18 @@ test('buildCliOptions maps optional, boolean, and related fields', () => {
       passWithNoTests: true,
     },
   });
+  assert.equal(full.watch, false);
+  assert.equal(full.run, true);
+  assert.equal(full.bail, 1);
+  assert.equal(full.maxWorkers, 1);
+  assert.equal(full.fileParallelism, false);
+  assert.equal(full.ui, false);
+  assert.equal(full.open, false);
+  assert.deepEqual(full.coverage, { enabled: false });
+  assert.equal(typeof full.reporters[0].onInit, 'function');
+  full.reporters[0].onInit();
+  assert.equal(full.fsModuleCache, false);
+  assert.deepEqual(full.experimental, { fsModuleCache: false });
   assert.equal(full.config, 'vitest.custom.ts');
   assert.deepEqual(full.project, ['web']);
   assert.equal(full.testNamePattern, 'works');
@@ -99,16 +125,29 @@ test('buildCliOptions maps optional, boolean, and related fields', () => {
   assert.equal(full.passWithNoTests, true);
   assert.deepEqual(full.related, ['src/a.ts']);
 
-  const filtered = buildCliOptions({ relatedSource: 'src/a.ts', filters: ['a.spec.ts'] });
-  assert.equal(filtered.related, undefined);
-  assert.equal(filtered.project, undefined);
+  const emptyProj = buildCliOptions({
+    filters: ['a.spec.ts'],
+    relatedSource: 'src/a.ts',
+    cliOptions: { project: [] },
+  });
+  assert.equal(emptyProj.project, undefined);
+  assert.equal(emptyProj.related, undefined);
+
+  const noRelated = buildCliOptions({ filters: [] });
+  assert.equal(noRelated.related, undefined);
+  const directRelated = buildCliOptions({ relatedSource: 'src/b.ts' });
+  assert.deepEqual(directRelated.related, ['src/b.ts']);
 });
 
 test('collectCandidatePaths, invalidateGraphPaths, and resetVitestBeforeRun invalidate all graphs', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_paths_'));
-  fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
-  const absFile = path.join(tmp, 'src', 'a.ts');
+  const pkgRoot = path.join(tmp, 'root');
+  const pkgCwd = path.join(pkgRoot, 'sub');
+  const outsideFile = path.join(tmp, 'outside.ts');
+  fs.mkdirSync(path.join(pkgCwd, 'src'), { recursive: true });
+  const absFile = path.join(pkgCwd, 'src', 'a.ts');
   fs.writeFileSync(absFile, 'export const a = 1;\n');
+  fs.writeFileSync(outsideFile, 'export const o = 1;\n');
 
   const invalidatedMods = [];
   const invalidatedFiles = [];
@@ -116,30 +155,35 @@ test('collectCandidatePaths, invalidateGraphPaths, and resetVitestBeforeRun inva
   const addedInvalidates = new Set();
   const clearCalls = [];
 
-  const makeGraph = (withFileMap) => {
+  const winKey = toPosix(absFile).toUpperCase();
+  const makeGraph = (withFileMap, omitInvalidate) => {
     const modA = { id: 'modA' };
     const modWin = { id: 'modWin' };
-    const pos = toPosix(absFile);
-    const map = withFileMap ? new Map([[pos.toUpperCase(), new Set([modWin])]]) : null;
+    const modOther = { id: 'modOther' };
+    const map = withFileMap
+      ? new Map([
+          [winKey, new Set([modWin])],
+          ['D:/unrelated/other.ts', new Set([modOther])],
+        ])
+      : null;
     return {
       getModulesByFile(p) {
         return p.endsWith('src/a.ts') ? new Set([modA]) : null;
       },
-      invalidateModule(m) {
-        invalidatedMods.push(m.id);
-      },
+      invalidateModule: omitInvalidate ? null : (m) => invalidatedMods.push(m.id),
       fileToModulesMap: map,
     };
   };
 
   const fakeVitest = {
-    config: { root: tmp },
+    config: { root: pkgRoot },
     projects: [
       {
         vite: {
-          moduleGraph: makeGraph(true),
+          moduleGraph: makeGraph(true, false),
           environments: {
-            ssr: { moduleGraph: makeGraph(false) },
+            ssr: { moduleGraph: makeGraph(false, false) },
+            noInv: { moduleGraph: makeGraph(true, true) },
             partial: { moduleGraph: { getModulesByFile: null } },
             empty: null,
           },
@@ -166,28 +210,41 @@ test('collectCandidatePaths, invalidateGraphPaths, and resetVitestBeforeRun inva
     },
   };
 
-  const candidates = collectCandidatePaths(fakeVitest, tmp, 'src\\a.ts', absFile);
+  const candidates = collectCandidatePaths(fakeVitest, pkgCwd, 'src\\a.ts', absFile);
+  assert.ok(candidates.includes(toPosix(path.posix.join(toPosix(pkgRoot), 'src/a.ts'))));
   assert.ok(candidates.includes(toPosix(absFile)));
 
-  const minimalVitest = { config: null };
-  assert.deepEqual(collectCandidatePaths(minimalVitest, tmp, null, null), []);
+  const outsideCandidates = collectCandidatePaths(fakeVitest, pkgCwd, null, outsideFile);
+  assert.deepEqual(outsideCandidates, [toPosix(outsideFile)]);
+  assert.deepEqual(collectCandidatePaths(fakeVitest, pkgCwd, null, pkgCwd), [toPosix(pkgCwd)]);
+  assert.deepEqual(
+    collectCandidatePaths({ config: {} }, pkgCwd, 'src/a.ts', null),
+    [toPosix(path.posix.join(toPosix(pkgCwd), 'src/a.ts'))],
+  );
+  assert.deepEqual(collectCandidatePaths({ config: null }, pkgCwd, null, null), []);
   assert.deepEqual(invalidateGraphPaths({ projects: null }, ['x']), ['x']);
 
   const matched = invalidateGraphPaths(fakeVitest, candidates);
-  assert.ok(matched.length >= 1);
+  assert.ok(matched.includes(winKey));
   assert.ok(invalidatedMods.includes('modA'));
-  assert.ok(invalidatedFiles.length >= 1);
+  if (process.platform === 'win32') {
+    assert.ok(invalidatedMods.includes('modWin'));
+    assert.ok(!invalidatedMods.includes('modOther'));
+  }
+  assert.ok(invalidatedFiles.includes(winKey));
 
-  resetVitestBeforeRun(fakeVitest, tmp, 'src/a.ts', absFile);
+  resetVitestBeforeRun(fakeVitest, pkgCwd, 'src/a.ts', null);
   assert.ok(changedCalls.length >= 1);
   assert.ok(addedInvalidates.size >= 1);
   assert.ok(clearCalls.includes('files'));
 
-  resetVitestBeforeRun({}, tmp, null, null);
+  resetVitestBeforeRun({ watcher: {}, state: { filesMap: null } }, pkgCwd, null, absFile);
+  resetVitestBeforeRun({}, pkgCwd, null, null);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 test('summarizeRun and promoteFailingSpec handle pass, fail, module errors, and unhandled errors', () => {
+  resetDriverState();
   const passSummary = summarizeRun(
     {
       testModules: [
@@ -203,8 +260,26 @@ test('summarizeRun and promoteFailingSpec handle pass, fail, module errors, and 
     {},
   );
   assert.equal(passSummary.passed, true);
+  assert.equal(passSummary.exitCode, 0);
   assert.equal(passSummary.totalTests, 1);
   assert.equal(passSummary.failedTests, 0);
+  assert.equal(passSummary.unhandledErrors, 0);
+
+  // Isolating module failures without test case failures or modErrors.
+  const bareModFail = summarizeRun(
+    { testModules: [{ moduleId: 'c.spec.ts', ok: () => false, errors: () => [], children: {} }] },
+    {},
+  );
+  assert.equal(bareModFail.passed, false);
+  assert.equal(bareModFail.unhandledErrors, 1);
+
+  const errListFail = summarizeRun(
+    { testModules: [{ moduleId: 'd.spec.ts', ok: () => false, errors: () => ['mod err'] }] },
+    {},
+  );
+  assert.equal(errListFail.passed, false);
+  assert.equal(errListFail.unhandledErrors, 1);
+  assert.ok(errListFail.outputTail.includes('mod err'));
 
   const failSummary = summarizeRun(
     {
@@ -219,19 +294,11 @@ test('summarizeRun and promoteFailingSpec handle pass, fail, module errors, and 
           ok: () => false,
           errors: () => [],
           children: {
-            allTests: () => [{ name: 'b', result: () => ({ state: 'failed', errors: [new Error('boom')] }) }],
+            allTests: () => [
+              { name: 'b', result: () => ({ state: 'failed', errors: [new Error('boom')] }) },
+              { fullName: 'suite > c', result: () => ({ state: 'failed', errors: 'bad' }) },
+            ],
           },
-        },
-        {
-          moduleId: 'c.spec.ts',
-          ok: () => false,
-          errors: () => [],
-          children: {},
-        },
-        {
-          moduleId: 'd.spec.ts',
-          ok: () => false,
-          errors: () => ['mod err'],
         },
       ],
       unhandledErrors: ['top err'],
@@ -239,19 +306,32 @@ test('summarizeRun and promoteFailingSpec handle pass, fail, module errors, and 
     { state: { errorsSet: new Set(['e1']) } },
   );
   assert.equal(failSummary.passed, false);
-  assert.equal(failSummary.failedTests, 1);
-  assert.equal(failSummary.unhandledErrors, 4);
+  assert.equal(failSummary.totalTests, 3);
+  assert.equal(failSummary.failedTests, 2);
+  assert.equal(failSummary.unhandledErrors, 2);
   assert.ok(failSummary.outputTail.includes('FAIL b:'));
+  assert.ok(failSummary.outputTail.includes('FAIL suite > c: '));
 
-  const fromState = summarizeRun(null, {
+  const stateMods = summarizeRun(null, {
     state: { getTestModules: () => [{ moduleId: 's.spec.ts' }] },
   });
-  assert.equal(fromState.passed, true);
+  assert.equal(stateMods.passed, true);
+  assert.equal(summarizeRun(null, { state: {} }).testModules.length, 0);
+
+  process.exitCode = 1;
+  const nonZeroExit = summarizeRun({ testModules: [{ moduleId: 'ok.spec.ts', ok: () => true }] }, {});
+  assert.equal(nonZeroExit.passed, false);
+  assert.equal(nonZeroExit.exitCode, 1);
+  process.exitCode = 0;
+
+  const zeroWithErr = summarizeRun({ testModules: [], unhandledErrors: ['err'] }, {});
+  assert.equal(zeroWithErr.passed, false);
 
   const specs = [{ moduleId: 'a.spec.ts' }, { moduleId: 'b.spec.ts' }];
   promoteFailingSpec(specs, failSummary.testModules);
   assert.equal(specs[0].moduleId, 'b.spec.ts');
-  promoteFailingSpec([{ moduleId: 'only.spec.ts' }], failSummary.testModules);
+  // Frozen 1-item list ensures idx === 0 does not mutate specs.
+  promoteFailingSpec(Object.freeze([{ moduleId: 'b.spec.ts' }]), failSummary.testModules);
   promoteFailingSpec(specs, [{ moduleId: 'missing.spec.ts', ok: () => false }]);
 });
 
@@ -260,7 +340,6 @@ test('loadVitestNode resolves local packages and vite-plus layouts', async () =>
   fs.writeFileSync(path.join(tmp, 'package.json'), '{"name":"app","type":"module"}');
   await assert.rejects(() => loadVitestNode(tmp));
 
-  // Add broken vitest/node first + valid vite-plus nested vitest/node.
   const brokenDir = path.join(tmp, 'node_modules', 'vitest');
   fs.mkdirSync(brokenDir, { recursive: true });
   fs.writeFileSync(path.join(brokenDir, 'package.json'), '{"name":"vitest","exports":{"./node":"./bad.mjs"}}');
@@ -287,23 +366,19 @@ test('IPC handlers cover init, widen, run, processInputLine, and shutdown', asyn
   const exitCodes = [];
   setExitHandler((c) => exitCodes.push(c));
 
-  // Uninitialized widen & run fail gracefully.
   await handleWiden({ id: 1 });
   await handleRun({ id: 2 });
 
-  // Unsupported dir without vitest.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_ipc_'));
   fs.writeFileSync(path.join(tmp, 'package.json'), '{"name":"empty","type":"module"}');
   await handleInit({ id: 3, cwd: tmp });
 
-  // Vitest module lacking createVitest.
   const vDir = path.join(tmp, 'node_modules', 'vitest');
   fs.mkdirSync(vDir, { recursive: true });
   fs.writeFileSync(path.join(vDir, 'package.json'), '{"name":"vitest","type":"module","exports":{"./node":"./index.mjs"}}');
   fs.writeFileSync(path.join(vDir, 'index.mjs'), 'export const x = 1;');
   await handleInit({ id: 4, cwd: tmp });
 
-  // Separate temp dir for fresh ESM import (no cached module collision with `x: 1` above).
   const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_ipc2_'));
   fs.writeFileSync(path.join(tmp2, 'package.json'), '{"name":"app2","type":"module"}');
   const vDir2 = path.join(tmp2, 'node_modules', 'vitest');
@@ -312,44 +387,67 @@ test('IPC handlers cover init, widen, run, processInputLine, and shutdown', asyn
   fs.writeFileSync(
     path.join(vDir2, 'index.mjs'),
     `let behavior = 'good';
+     export const calls = { create: [], relevant: [], glob: [], run: [], invalidated: [], configs: [], close: 0 };
      export function __setBehavior(b) { behavior = b; }
-     export async function createVitest() {
-       if (behavior === 'lacks_api') return {};
+     export async function createVitest(mode, cli, overrides, stdio) {
+       calls.create.push({ mode, cli, overrides, stdio });
+       if (behavior === 'null_api') return null;
+       if (behavior === 'half_api') return { getRelevantTestSpecifications: () => [] };
        if (behavior === 'throw_init') throw new Error('boom_init');
-       const mod = {
+       const modA = {
          moduleId: 'a.spec.ts',
-         _ok: true,
-         ok() { return this._ok; },
+         ok() { return true; },
          errors() { return []; },
-         children: { allTests: () => [{ name: 't', result: () => ({ state: mod._ok ? 'passed' : 'failed', errors: [] }) }] },
+         children: { allTests: () => [{ name: 'ta', result: () => ({ state: 'passed', errors: [] }) }] },
        };
+       const modB = {
+         moduleId: 'b.spec.ts',
+         _fail: false,
+         ok() { return !this._fail; },
+         errors() { return []; },
+         children: { allTests: () => [{ name: 'tb', result: () => ({ state: modB._fail ? 'failed' : 'passed', errors: modB._fail ? [new Error('bad_b')] : [] }) }] },
+       };
+       const filesMap = new Map([['stale', 1]]);
+       const cfg = { root: process.cwd(), related: ['x.ts'], changed: true };
+       calls.configs.push(cfg);
        return {
-         config: { root: process.cwd() },
+         config: cfg,
          watcher: null,
-         state: { getTestModules: () => [] },
-         async getRelevantTestSpecifications() {
+         state: { filesMap, getTestModules: () => [] },
+         invalidateFile(p) { calls.invalidated.push(p); },
+         async getRelevantTestSpecifications(filters) {
+           calls.relevant.push(filters);
            if (behavior === 'no_specs') return [];
            return [{ moduleId: 'a.spec.ts' }, { moduleId: 'b.spec.ts' }];
          },
-         async globTestSpecifications() {
+         async globTestSpecifications(filters) {
+           calls.glob.push(filters);
            if (behavior === 'widen_none') return [];
            if (behavior === 'widen_throw') throw new Error('widen_boom');
-           return [{ moduleId: 'a.spec.ts' }];
+           return [{ moduleId: 'a.spec.ts' }, { moduleId: 'b.spec.ts' }];
          },
-         async runTestSpecifications() {
+         async runTestSpecifications(runSpecs, allTests) {
+           calls.run.push({ runSpecs: [...runSpecs], allTests });
+           const spinStart = performance.now();
+           while (performance.now() - spinStart < 3) {}
            if (behavior === 'zero_exec') return { testModules: [], unhandledErrors: [] };
+           if (behavior === 'zero_with_fail') return { testModules: [], unhandledErrors: ['u'] };
+           if (behavior === 'zero_with_exit') { process.exitCode = 1; return { testModules: [], unhandledErrors: [] }; }
            if (behavior === 'run_throw') throw new Error('dirty_boom');
-           mod._ok = behavior !== 'fail';
-           return { testModules: [mod], unhandledErrors: [] };
+           modB._fail = behavior === 'fail_b';
+           return { testModules: [modA, modB], unhandledErrors: [] };
          },
-         async close() {},
+         async close() { calls.close += 1; },
        };
      }`,
   );
 
   const vMod = await import(`file:///${path.join(vDir2, 'index.mjs').replace(/\\/g, '/')}`);
-  vMod.__setBehavior('lacks_api');
+  vMod.__setBehavior('null_api');
   await handleInit({ id: 5, cwd: tmp2, workerCacheDir: path.join(tmp2, '.cache') });
+
+  vMod.__setBehavior('half_api');
+  await handleInit({ id: 50, cwd: tmp2 });
 
   vMod.__setBehavior('throw_init');
   await handleInit({ id: 6, cwd: tmp2 });
@@ -366,45 +464,116 @@ test('IPC handlers cover init, widen, run, processInputLine, and shutdown', asyn
 
   vMod.__setBehavior('zero_exec');
   await handleRun({ id: 11 });
+  vMod.__setBehavior('zero_with_fail');
+  await handleRun({ id: 111 });
+  vMod.__setBehavior('zero_with_exit');
+  await handleRun({ id: 112 });
+
   vMod.__setBehavior('good');
+  const tBeforePass = performance.now();
   await handleRun({ id: 12, mutatedFileRel: 'src/x.ts' });
-  vMod.__setBehavior('fail');
+  vMod.__setBehavior('fail_b');
   await handleRun({ id: 13 });
   vMod.__setBehavior('run_throw');
-  await handleRun({ id: 14 });
+  const tBeforeDirty = performance.now();
+  await handleRun({ id: 14, mutatedFileAbs: path.join(tmp2, 'src', 'y.ts') });
+  assert.equal(vMod.calls.run[vMod.calls.run.length - 1].runSpecs[0].moduleId, 'b.spec.ts');
 
+  const beforeBlankCount = readReplies().length;
   await processInputLine('   ');
+  assert.equal(readReplies().length, beforeBlankCount);
   await processInputLine('{not json');
-  await processInputLine(JSON.stringify({ id: 15, op: 'unknown' }));
-  await dispatchMessage({ id: 16, op: 'init', cwd: tmp2 });
+  await processInputLine(JSON.stringify({ id: 0, op: 'unknown' }));
+  await dispatchMessage({ op: 'unknown_no_id' });
+  await dispatchMessage({ id: 16, op: 'init', cwd: tmp2, filters: ['f.spec.ts'] });
   await dispatchMessage({ id: 17, op: 'widen' });
-  await dispatchMessage({ id: 18, op: 'run' });
+  await dispatchMessage({ id: 18, op: 'run', mutatedFileAbs: path.join(tmp2, 'src', 'z.ts') });
   await dispatchMessage({ id: 19, op: 'close' });
-  await shutdown(0); // second call hits early `if (closing) return;`
+  await shutdown(0);
 
   const replies = readReplies();
   const byId = new Map(replies.map((r) => [r.id, r]));
-  assert.equal(byId.get(1).kind, 'error');
-  assert.equal(byId.get(2).kind, 'error');
-  assert.equal(byId.get(3).kind, 'unsupported');
-  assert.equal(byId.get(4).kind, 'unsupported');
-  assert.equal(byId.get(5).kind, 'unsupported');
-  assert.equal(byId.get(6).kind, 'init_failed');
-  assert.equal(byId.get(7).kind, 'no_specs');
-  assert.equal(byId.get(8).kind, 'no_specs');
-  assert.equal(byId.get(9).kind, 'error');
-  assert.equal(byId.get(10).kind, 'ready');
-  assert.equal(byId.get(11).kind, 'error');
-  assert.equal(byId.get(12).passed, true);
-  assert.equal(byId.get(13).passed, false);
-  assert.equal(byId.get(14).dirty, true);
-  assert.equal(byId.get(-1).kind, 'error');
-  assert.equal(byId.get(15).kind, 'error');
-  assert.equal(byId.get(19).kind, 'closed');
-  assert.deepEqual(exitCodes, [0]);
 
-  setExitHandler(null);
-  setIpcWriter(null);
+  assert.deepEqual(byId.get(1), { v: 1, id: 1, ok: false, kind: 'error', error: 'Vitest not initialized' });
+  assert.deepEqual(byId.get(2), { v: 1, id: 2, ok: false, kind: 'error', error: 'Vitest not initialized' });
+  assert.equal(byId.get(3).v, 1);
+  assert.equal(byId.get(3).ok, false);
+  assert.equal(byId.get(3).kind, 'unsupported');
+  assert.equal(byId.get(4).error, 'vitest/node lacks createVitest');
+  assert.equal(byId.get(5).kind, 'unsupported');
+  assert.equal(byId.get(50).kind, 'unsupported');
+  assert.equal(byId.get(6).kind, 'init_failed');
+  assert.ok(byId.get(6).error.includes('boom_init'));
+  assert.equal(byId.get(7).error, 'No matching test specifications');
+  assert.equal(byId.get(8).error, 'No test specifications after widening');
+  assert.equal(byId.get(9).kind, 'error');
+  assert.ok(byId.get(9).error.includes('widen_boom'));
+  assert.deepEqual(byId.get(10), { v: 1, id: 10, ok: true, kind: 'ready', specCount: 2 });
+  assert.equal(vMod.calls.configs[vMod.calls.configs.length - 1].related, undefined);
+  assert.equal(vMod.calls.configs[vMod.calls.configs.length - 1].changed, false);
+  assert.deepEqual(byId.get(11), { v: 1, id: 11, ok: false, kind: 'error', error: 'zero test modules executed' });
+  assert.equal(byId.get(111).kind, 'result');
+  assert.equal(byId.get(111).passed, false);
+  assert.equal(byId.get(112).kind, 'result');
+  assert.equal(byId.get(112).passed, false);
+
+  const passRes = byId.get(12);
+  assert.equal(passRes.v, 1);
+  assert.equal(passRes.ok, true);
+  assert.equal(passRes.kind, 'result');
+  assert.equal(passRes.passed, true);
+  assert.equal(passRes.dirty, false);
+  assert.equal(passRes.failedTests, 0);
+  assert.equal(passRes.totalTests, 2);
+  assert.equal(passRes.unhandledErrors, 0);
+  assert.equal(passRes.outputTail, '');
+  assert.ok(passRes.seconds >= 0.001 && passRes.seconds < 1.0 && passRes.seconds < (2 * tBeforePass) / 1000);
+
+  const failRes = byId.get(13);
+  assert.equal(failRes.passed, false);
+  assert.equal(failRes.dirty, false);
+  assert.equal(failRes.failedTests, 1);
+  assert.ok(failRes.outputTail.includes('bad_b'));
+
+  const dirtyRes = byId.get(14);
+  assert.equal(dirtyRes.v, 1);
+  assert.equal(dirtyRes.ok, true);
+  assert.equal(dirtyRes.passed, false);
+  assert.equal(dirtyRes.dirty, true);
+  assert.equal(dirtyRes.failedTests, 0);
+  assert.equal(dirtyRes.totalTests, 0);
+  assert.equal(dirtyRes.unhandledErrors, 1);
+  assert.ok(dirtyRes.outputTail.includes('dirty_boom'));
+  assert.ok(dirtyRes.seconds >= 0.001 && dirtyRes.seconds < 1.0 && dirtyRes.seconds < (2 * tBeforeDirty) / 1000);
+
+  assert.deepEqual(byId.get(0), { v: 1, id: 0, ok: false, kind: 'error', error: 'unknown op: unknown' });
+  const parseErr = replies.find((r) => r.id === -1 && r.error.startsWith('invalid JSON request:'));
+  assert.ok(parseErr);
+  assert.equal(parseErr.v, 1);
+  assert.equal(parseErr.ok, false);
+  assert.equal(parseErr.kind, 'error');
+  assert.deepEqual(byId.get(16), { v: 1, id: 16, ok: true, kind: 'ready', specCount: 2 });
+  assert.deepEqual(byId.get(17), { v: 1, id: 17, ok: true, kind: 'ready', specCount: 2 });
+  assert.equal(byId.get(18).kind, 'result');
+  assert.deepEqual(byId.get(19), { v: 1, id: 19, ok: true, kind: 'closed' });
+  assert.deepEqual(exitCodes, [0]);
+  assert.ok(vMod.calls.invalidated.some((p) => p.endsWith('src/x.ts')));
+  assert.ok(vMod.calls.invalidated.some((p) => p.endsWith('src/z.ts')));
+
+  assert.equal(vMod.calls.create[0].mode, 'test');
+  assert.equal(vMod.calls.create[0].overrides.server.watch, null);
+  assert.ok(vMod.calls.create[0].overrides.cacheDir.endsWith('.cache'));
+  assert.equal(vMod.calls.create[1].overrides.cacheDir, undefined);
+  assert.equal(vMod.calls.create[0].stdio.stdout, process.stderr);
+  assert.equal(vMod.calls.create[0].stdio.stderr, process.stderr);
+  assert.deepEqual(vMod.calls.relevant[0], []);
+  assert.deepEqual(vMod.calls.relevant[vMod.calls.relevant.length - 1], ['f.spec.ts']);
+  assert.deepEqual(vMod.calls.glob[0], []);
+  assert.equal(vMod.calls.run[0].allTests, false);
+  assert.equal(vMod.calls.close, 1);
+
+  setExitHandler();
+  setIpcWriter();
   resetDriverState();
   fs.rmSync(tmp, { recursive: true, force: true });
   fs.rmSync(tmp2, { recursive: true, force: true });

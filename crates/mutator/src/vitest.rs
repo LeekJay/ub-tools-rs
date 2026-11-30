@@ -55,39 +55,6 @@ const NON_VITEST_RUNNERS: &[&str] = &[
     "node --test",
 ];
 const REJECTED_SUBCOMMANDS: &[&str] = &["watch", "bench", "typecheck", "list", "related", "init"];
-const REJECTED_FLAGS: &[&str] = &[
-    "--watch",
-    "-w",
-    "--ui",
-    "--coverage",
-    "--typecheck",
-    "--browser",
-    "--shard",
-    "--changed",
-    "--related",
-    "--update",
-    "-u",
-    "--merge-reports",
-    "--inspect",
-    "--inspect-brk",
-    "--mode",
-    "--retry",
-    "--standalone",
-    "--api",
-    "--open",
-    "--dom",
-    "--no-bail",
-    "--",
-];
-const REJECTED_PREFIXES: &[&str] = &[
-    "--coverage.",
-    "--browser.",
-    "--sequence.",
-    "--setupFiles",
-    "--setup-files",
-    "--globalSetup",
-    "--global-setup",
-];
 const DIAGNOSTIC_TAIL_LIMIT: usize = 64 * 1024;
 const CLOSE_GRACE: Duration = Duration::from_millis(800);
 const POST_KILL_REAP: Duration = Duration::from_millis(500);
@@ -747,10 +714,11 @@ fn take_opt_value<'a>(
 }
 
 fn has_line_filter_suffix(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    let start = usize::from(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') * 2;
-    token[start..]
-        .rsplit_once(':')
+    let rest = token
+        .strip_prefix(|ch: char| ch.is_ascii_alphabetic())
+        .and_then(|s| s.strip_prefix(':'))
+        .unwrap_or(token);
+    rest.rsplit_once(':')
         .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -871,9 +839,6 @@ fn parse_vitest_args(args: &[String], launcher: VitestLauncher) -> Option<Vitest
             continue;
         }
         let (flag, inline) = split_flag(token);
-        if REJECTED_FLAGS.contains(&flag) || REJECTED_PREFIXES.iter().any(|p| flag.starts_with(p)) {
-            return None;
-        }
         apply_vitest_flag(&mut cfg, args, &mut idx, flag, inline)?;
         idx += 1;
     }
@@ -1778,5 +1743,374 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         assert!(VitestDriverError::InitFailed { reason: "bad".into(), output_tail: "l1\nl2".into() }.to_string().contains("l2"));
         assert!(VitestDriverError::ProtocolError { detail: "oops".into(), output_tail: String::new() }.to_string().contains("oops"));
         assert!(VitestDriverError::ProcessExitedEarly { code: Some(9), output_tail: String::new() }.to_string().contains("Some(9)"));
+    }
+
+    #[test]
+    fn vitest_edge_branches_planning_and_worker_protocol_work() {
+        let outer = temp_dir("edges_outer");
+        std::fs::create_dir_all(outer.join("node_modules/vitest")).unwrap();
+        std::fs::write(outer.join("node_modules/vitest/package.json"), "{}").unwrap();
+        let root = outer.join("repo");
+        let sub_pkg = root.join("apps/web");
+        std::fs::create_dir_all(sub_pkg.join("src")).unwrap();
+        let app_ts = sub_pkg.join("src/a.ts");
+        std::fs::write(&app_ts, "export const x = 1;").unwrap();
+
+        // Bound check: node_modules/vitest outside `root` must not be matched.
+        assert!(!has_vitest_package(&sub_pkg, &root));
+        assert!(!has_vitest_package(&root, &root));
+
+        // Detect vite-plus inside root from nested package dir.
+        std::fs::create_dir_all(root.join("node_modules/vite-plus")).unwrap();
+        std::fs::write(root.join("node_modules/vite-plus/package.json"), "{}").unwrap();
+        assert!(has_vitest_package(&sub_pkg, &root));
+
+        // Nested vitest pkg with no root node_modules exercises override fallback lookup.
+        let nested_root = outer.join("nested_repo");
+        let nested_pkg = nested_root.join("apps/web");
+        std::fs::create_dir_all(nested_pkg.join("node_modules/vitest")).unwrap();
+        std::fs::write(nested_pkg.join("node_modules/vitest/package.json"), "{}").unwrap();
+        std::fs::create_dir_all(nested_pkg.join("src")).unwrap();
+        let nested_ts = nested_pkg.join("src/a.ts");
+        std::fs::write(&nested_ts, "export const x = 1;").unwrap();
+        std::fs::write(nested_pkg.join("package.json"), r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        let empty_importers = HashSet::new();
+        assert!(matches!(
+            plan(
+                &TestPlanRequest {
+                    root: &nested_root,
+                    source: &nested_ts,
+                    language: "typescript",
+                    override_cmd: Some("vitest run"),
+                    importers: &empty_importers,
+                    persistent_mode: PersistentRunnerMode::Auto,
+                    allows_persistent: true,
+                },
+                &JsTestDiscover,
+            ),
+            Some(TestPlan::VitestPersistent { .. })
+        ));
+
+        // Empty override_cmd falls through to plan_default; non-JS/TS returns None; no-pkg override stays Subprocess.
+        let bare_root = outer.join("bare_repo");
+        std::fs::create_dir_all(bare_root.join("src")).unwrap();
+        let bare_ts = bare_root.join("src/a.ts");
+        std::fs::write(&bare_ts, "export const x = 1;").unwrap();
+        std::fs::write(bare_root.join("package.json"), r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        assert!(matches!(
+            plan(
+                &TestPlanRequest {
+                    root: &bare_root,
+                    source: &bare_ts,
+                    language: "typescript",
+                    override_cmd: Some("vitest run"),
+                    importers: &empty_importers,
+                    persistent_mode: PersistentRunnerMode::Auto,
+                    allows_persistent: true,
+                },
+                &JsTestDiscover,
+            ),
+            Some(TestPlan::Subprocess { .. })
+        ));
+        assert!(matches!(
+            plan(
+                &TestPlanRequest {
+                    root: &bare_root,
+                    source: &bare_ts,
+                    language: "typescript",
+                    override_cmd: Some(""),
+                    importers: &empty_importers,
+                    persistent_mode: PersistentRunnerMode::Auto,
+                    allows_persistent: true,
+                },
+                &JsTestDiscover,
+            ),
+            Some(TestPlan::Subprocess { .. })
+        ));
+        assert!(plan(
+            &TestPlanRequest {
+                root: &bare_root,
+                source: &bare_ts,
+                language: "python",
+                override_cmd: None,
+                importers: &empty_importers,
+                persistent_mode: PersistentRunnerMode::Auto,
+                allows_persistent: true,
+            },
+            &JsTestDiscover,
+        )
+        .is_none());
+
+        // plan_default config fields, filtered vs unfiltered fallback, and persistent eligibility gates.
+        let mut importers = HashSet::new();
+        importers.insert("apps/web/src/a.spec.ts".to_string());
+        std::fs::write(nested_pkg.join("src/a.spec.ts"), "").unwrap();
+        let env_ready = EnvCapabilities {
+            has_node: true,
+            has_vitest_pkg: true,
+            has_vp: false,
+        };
+        let req_auto = TestPlanRequest {
+            root: &nested_root,
+            source: &nested_ts,
+            language: "typescript",
+            override_cmd: None,
+            importers: &importers,
+            persistent_mode: PersistentRunnerMode::Auto,
+            allows_persistent: true,
+        };
+        match plan_default(&req_auto, &nested_root, &nested_pkg, &JsTestDiscover, &env_ready).unwrap() {
+            TestPlan::VitestPersistent { config, fallback, unfiltered_fallback, .. } => {
+                assert!(!config.pass_with_no_tests);
+                let Command::Argv(fb) = fallback else { panic!("expected argv fallback") };
+                let Command::Argv(uf) = unfiltered_fallback else { panic!("expected argv unfiltered") };
+                assert!(fb.iter().any(|a| a.contains("a.spec.ts")));
+                assert!(!uf.iter().any(|a| a.contains("a.spec.ts")));
+            }
+            other => panic!("expected VitestPersistent, got {other:?}"),
+        }
+        assert!(matches!(
+            plan_default(
+                &TestPlanRequest { persistent_mode: PersistentRunnerMode::Disabled, ..req_auto },
+                &nested_root,
+                &nested_pkg,
+                &JsTestDiscover,
+                &env_ready,
+            ),
+            Some(TestPlan::Subprocess { .. })
+        ));
+        assert!(matches!(
+            plan_default(
+                &TestPlanRequest { allows_persistent: false, ..req_auto },
+                &nested_root,
+                &nested_pkg,
+                &JsTestDiscover,
+                &env_ready,
+            ),
+            Some(TestPlan::Subprocess { .. })
+        ));
+        assert!(matches!(
+            plan_default(
+                &req_auto,
+                &nested_root,
+                &nested_pkg,
+                &JsTestDiscover,
+                &EnvCapabilities { has_node: false, ..env_ready },
+            ),
+            Some(TestPlan::Subprocess { .. })
+        ));
+
+        // Signal selection and word boundary edge cases.
+        assert!(ProjectVitestSignals { has_dep: true, has_vp_dep: false, has_vitest_cfg: false, has_vite_test_cfg: false }.has_any_vitest_marker());
+        assert!(ProjectVitestSignals { has_dep: false, has_vp_dep: false, has_vitest_cfg: true, has_vite_test_cfg: false }.has_any_vitest_marker());
+        assert!(ProjectVitestSignals { has_dep: false, has_vp_dep: false, has_vitest_cfg: false, has_vite_test_cfg: true }.has_any_vitest_marker());
+        assert!(!ProjectVitestSignals { has_dep: false, has_vp_dep: false, has_vitest_cfg: false, has_vite_test_cfg: false }.has_any_vitest_marker());
+
+        assert_eq!(
+            select_launcher_from_signals(
+                &ProjectVitestSignals { has_dep: false, has_vp_dep: false, has_vitest_cfg: true, has_vite_test_cfg: false },
+                "",
+                true,
+            ),
+            Some(VitestLauncher::VitestCli)
+        );
+        assert_eq!(
+            select_launcher_from_signals(
+                &ProjectVitestSignals { has_dep: true, has_vp_dep: false, has_vitest_cfg: false, has_vite_test_cfg: false },
+                "",
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_launcher_from_signals(
+                &ProjectVitestSignals { has_dep: false, has_vp_dep: false, has_vitest_cfg: false, has_vite_test_cfg: true },
+                "",
+                false,
+            ),
+            None
+        );
+        assert!(!is_word_boundary(b"a_b", Some(1)));
+        assert!(!is_word_boundary(b"a_b", Some(0)));
+        assert!(is_word_boundary(b"a b", Some(1)));
+        assert!(is_word_boundary(b"a", None));
+        assert!(!contains_word("xvitest", "vitest"));
+        assert!(!contains_word("vitest_plugin", "vitest"));
+
+        // Shell tokenization, launcher matching, line-filter detection, bail/toggle/rejected flags.
+        assert!(!is_shell_expansion('a', Some('(')));
+        assert!(!is_shell_expansion('$', Some('a')));
+        assert!(is_shell_expansion('$', Some('(')));
+        assert_eq!(
+            tokenize_simple_shell("vitest run   ").unwrap(),
+            vec!["vitest".to_string(), "run".to_string()]
+        );
+        assert!(tokenize_simple_shell("C:/dir=1/vitest run").is_some());
+        assert_eq!(skip_runner_prefix(&[]), 0);
+        assert!(matches!(
+            match_launcher(&["node".into(), "vitest.mjs".into(), "run".into()]),
+            Some((VitestLauncher::VitestCli, rest)) if rest.is_empty()
+        ));
+        assert!(match_launcher(&["node".into(), "test".into()]).is_none());
+
+        assert!(!has_line_filter_suffix("C:12"));
+        assert!(!has_line_filter_suffix("a.spec.ts:"));
+        assert!(!has_line_filter_suffix("a.spec.ts:foo"));
+        assert!(has_line_filter_suffix(r"C:\src\a.spec.ts:12"));
+
+        let bail_one = parse_vitest_args(&["--bail=1".into()], VitestLauncher::VitestCli).unwrap();
+        assert!(bail_one.test_filters.is_empty());
+        let bail_two = parse_vitest_args(&["--bail".into(), "2".into()], VitestLauncher::VitestCli).unwrap();
+        assert!(bail_two.test_filters.is_empty());
+        assert!(parse_vitest_args(&["--bail".into(), "0".into()], VitestLauncher::VitestCli).is_none());
+
+        let toggled = parse_vitest_args(&["--no-isolate".into(), "--globals".into()], VitestLauncher::VitestCli).unwrap();
+        assert_eq!(toggled.isolate, Some(false));
+        assert_eq!(toggled.globals, Some(true));
+        assert!(parse_vitest_args(&["--watch".into()], VitestLauncher::VitestCli).is_none());
+        assert!(parse_vitest_args(&["--coverage.enabled=true".into()], VitestLauncher::VitestCli).is_none());
+
+        // TailBuffer exact boundary & single-byte stderr drain EOF check.
+        let tail = TailBuffer::default();
+        tail.push_line(&"a".repeat(DIAGNOSTIC_TAIL_LIMIT - 1));
+        tail.push_line("b");
+        assert_eq!(tail.inner.lock().unwrap().len(), DIAGNOSTIC_TAIL_LIMIT);
+
+        let stderr_tail = TailBuffer::default();
+        spawn_stderr_drain(std::io::Cursor::new(b"\nz".to_vec()), stderr_tail.clone(), true)
+            .join()
+            .unwrap();
+        assert_eq!(stderr_tail.snapshot_tail(64), "z");
+
+        // VitestWorker protocol checks: v=1, alloc_id increments, spurious id=0 ignored, close sent once, errors caught.
+        let proto_dir = outer.join("proto");
+        std::fs::create_dir_all(&proto_dir).unwrap();
+        let close_log = proto_dir.join("close_log.txt");
+        let mode_file = proto_dir.join("mode.txt");
+        let proto_driver = proto_dir.join("proto_driver.mjs");
+        std::fs::write(
+            &proto_driver,
+            format!(
+                r#"import fs from 'node:fs';
+import readline from 'node:readline';
+const S = process.env.MUTATOR_VITEST_SENTINEL;
+const send = (o) => process.stdout.write(S + JSON.stringify(o) + '\n');
+const mode = fs.readFileSync({mode_path:?}, 'utf8').trim();
+readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }}).on('line', (line) => {{
+  const m = JSON.parse(line);
+  if (m.v !== 1) {{
+    send({{ v: 1, id: m.id, ok: false, kind: 'error', error: 'bad version' }});
+    return;
+  }}
+  if (m.op === 'init') {{
+    if (mode === 'ok_false_ready') {{
+      process.stdout.write('diag stdout line\n\n');
+      send({{ v: 1, id: m.id, ok: false, kind: 'ready', error: 'not ready' }});
+    }} else if (mode === 'ok_true_bogus') {{
+      send({{ v: 1, id: m.id, ok: true, kind: 'bogus', error: 'bogus kind' }});
+    }} else if (mode === 'widen_no_specs') {{
+      send({{ v: 1, id: m.id, ok: true, kind: 'no_specs' }});
+    }} else {{
+      send({{ v: 1, id: m.id, ok: true, kind: 'ready' }});
+    }}
+  }} else if (m.op === 'widen') {{
+    send({{ v: 1, id: m.id, ok: true, kind: 'no_specs', error: 'still no specs' }});
+  }} else if (m.op === 'run') {{
+    if (m.mutatedFileRel === 'err_result.ts') {{
+      send({{ v: 1, id: m.id, ok: false, kind: 'result', error: 'runner oops' }});
+    }} else {{
+      send({{ v: 1, id: 0, ok: true, kind: 'ignored' }});
+      send({{ v: 1, id: m.id, ok: true, kind: 'result', passed: true, seconds: 0.01, failedTests: 0, dirty: false }});
+    }}
+  }} else if (m.op === 'close') {{
+    fs.appendFileSync({close_log:?}, `close v=${{m.v}}\n`);
+    process.exit(0);
+  }}
+}});
+"#,
+                mode_path = mode_file.to_string_lossy().replace('\\', "/"),
+                close_log = close_log.to_string_lossy().replace('\\', "/"),
+            ),
+        )
+        .unwrap();
+
+        let proto_cfg = VitestConfig {
+            test_filters: Vec::new(),
+            filter_source: FilterSource::Unfiltered,
+            related_source: None,
+            launcher: VitestLauncher::VitePlus,
+            config_file: None,
+            projects: Vec::new(),
+            test_name_pattern: None,
+            environment: None,
+            pool: None,
+            isolate: None,
+            globals: None,
+            dir: None,
+            vitest_root: None,
+            pass_with_no_tests: false,
+            test_timeout_ms: None,
+        };
+
+        std::fs::write(&mode_file, "ok_false_ready").unwrap();
+        match VitestWorker::spawn(&proto_driver, &proto_dir, &proto_dir, &proto_cfg, 5.0, false) {
+            Err(VitestDriverError::InitFailed { output_tail, .. }) => {
+                assert!(output_tail.contains("diag stdout line"));
+            }
+            Ok(_) => panic!("expected InitFailed for ok=false, kind=ready"),
+            Err(e) => panic!("unexpected err: {e:?}"),
+        }
+
+        std::fs::write(&mode_file, "ok_true_bogus").unwrap();
+        assert!(matches!(
+            VitestWorker::spawn(&proto_driver, &proto_dir, &proto_dir, &proto_cfg, 5.0, false),
+            Err(VitestDriverError::InitFailed { .. })
+        ));
+
+        std::fs::write(&mode_file, "widen_no_specs").unwrap();
+        let mut widen_w = match VitestWorker::spawn(&proto_driver, &proto_dir, &proto_dir, &proto_cfg, 5.0, false).unwrap() {
+            SpawnOutcome::NoSpecs(w) => w,
+            SpawnOutcome::Ready(_) => panic!("expected NoSpecs"),
+        };
+        assert!(matches!(
+            widen_w.widen_to_unfiltered(5.0),
+            Err(VitestDriverError::InitFailed { reason, .. }) if reason.contains("still no specs")
+        ));
+        widen_w.close();
+
+        let _ = std::fs::remove_file(&close_log);
+        std::fs::write(&mode_file, "ready").unwrap();
+        let mut worker = match VitestWorker::spawn(&proto_driver, &proto_dir, &proto_dir, &proto_cfg, 5.0, false).unwrap() {
+            SpawnOutcome::Ready(w) => w,
+            SpawnOutcome::NoSpecs(_) => panic!("expected Ready"),
+        };
+        // init used id 1 -> next alloc_id calls return 2 then 3.
+        assert_eq!(worker.alloc_id(), 2);
+        assert_eq!(worker.alloc_id(), 3);
+        assert!(matches!(
+            worker.run_baseline(Some(5.0)).unwrap(),
+            VitestRunOutcome::Completed { passed: true, .. }
+        ));
+        assert!(matches!(
+            worker.run_mutant("err_result.ts", &proto_dir.join("err_result.ts"), 5.0),
+            Err(VitestDriverError::ProtocolError { .. })
+        ));
+        worker.shutdown_gracefully();
+        assert!(!worker.alive);
+        assert!(matches!(
+            worker.run_baseline(Some(1.0)),
+            Err(VitestDriverError::ProcessExitedEarly { .. })
+        ));
+        worker.close();
+        assert_eq!(std::fs::read_to_string(&close_log).unwrap(), "close v=1\n");
+
+        let mut kill_worker = match VitestWorker::spawn(&proto_driver, &proto_dir, &proto_dir, &proto_cfg, 5.0, false).unwrap() {
+            SpawnOutcome::Ready(w) => w,
+            SpawnOutcome::NoSpecs(_) => panic!("expected Ready"),
+        };
+        kill_worker.kill_and_reap();
+        assert!(!kill_worker.alive);
+
+        let _ = std::fs::remove_dir_all(&outer);
     }
 }

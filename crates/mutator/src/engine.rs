@@ -478,6 +478,11 @@ impl<'a> EdnCheckpointer<'a> {
     }
 }
 
+fn should_flush_checkpoint(dirty_count: usize, elapsed: Duration) -> bool {
+    (dirty_count >= 10 && elapsed >= Duration::from_secs(2))
+        || elapsed >= Duration::from_secs(10)
+}
+
 impl CheckpointSink for EdnCheckpointer<'_> {
     fn record_outcome(&self, mutation_id: &str, status: &str) {
         let should_flush = {
@@ -486,9 +491,7 @@ impl CheckpointSink for EdnCheckpointer<'_> {
                 .outcomes
                 .insert(mutation_id.to_string(), status.to_string());
             guard.dirty_count += 1;
-            let elapsed = guard.last_flush.elapsed();
-            (guard.dirty_count >= 10 && elapsed >= Duration::from_secs(2))
-                || (guard.dirty_count >= 1 && elapsed >= Duration::from_secs(10))
+            should_flush_checkpoint(guard.dirty_count, guard.last_flush.elapsed())
         };
         if should_flush {
             self.flush_monotonic();
@@ -712,7 +715,7 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
         &importers,
         runner.allows_persistent_sessions(),
     );
-    let checkpointer = (!opts.no_metrics && exec.selected.len() > 1).then(|| {
+    let checkpointer = (!opts.no_metrics).then(|| {
         EdnCheckpointer::new(
             &exec.loaded.root,
             &exec.loaded.file_key,
@@ -1752,6 +1755,279 @@ mod tests {
         let remaining = select_sites(&sites, &covered, &history, &digests, false, None);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].mutation_id, sites[1].mutation_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpointer_thresholds_forms_and_mutate_file_outcomes_are_exact() {
+        assert!(!should_flush_checkpoint(9, Duration::from_secs(2)));
+        assert!(!should_flush_checkpoint(10, Duration::from_millis(1999)));
+        assert!(should_flush_checkpoint(10, Duration::from_secs(2)));
+        assert!(!should_flush_checkpoint(1, Duration::from_millis(9999)));
+        assert!(should_flush_checkpoint(1, Duration::from_secs(10)));
+
+        let root = std::env::temp_dir().join(format!("mutator_eng_full_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file_path = root.join("src").join("demo.py");
+        let code = "def calc(a, b, c, d, e, f, g, h, i, j):\n    return a + b + c + d + e + f + g + h + i + j\n";
+        std::fs::write(&file_path, code).unwrap();
+        let bytes = code.as_bytes();
+
+        let sites: Vec<Site> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'+')
+            .enumerate()
+            .map(|(n, (idx, _))| Site {
+                file: "src/demo.py".into(),
+                namespace: "demo".into(),
+                form_id: "defn/calc".into(),
+                name: "calc".into(),
+                line: 2,
+                start: idx,
+                end: idx + 1,
+                original: "+".into(),
+                mutant: "-".into(),
+                category: "arithmetic".into(),
+                mutation_id: format!("m{n}"),
+                anchor_line: 2,
+            })
+            .collect();
+        assert_eq!(sites.len(), 9);
+        let mut covered: HashMap<String, bool> = sites.iter().map(|s| (s.mutation_id.clone(), true)).collect();
+        let extra_site = Site {
+            file: "src/demo.py".into(),
+            namespace: "demo".into(),
+            form_id: "defn/calc".into(),
+            name: "calc".into(),
+            line: 2,
+            start: 0,
+            end: 3,
+            original: "def".into(),
+            mutant: "def".into(),
+            category: "other".into(),
+            mutation_id: "m_last".into(),
+            anchor_line: 2,
+        };
+        let mut ten_sites = sites.clone();
+        ten_sites.push(extra_site);
+        covered.insert("m_last".into(), true);
+        let spans = HashMap::from([(("demo".into(), "defn/calc".into()), (1, 2, "calc".into(), false))]);
+        let digests = HashMap::from([(("demo".into(), "defn/calc".into()), "dig".into())]);
+
+        // Unrecorded policy: CountAsSurvived counts unrecorded site as survived, Omit does not.
+        let counted = build_forms_from_parts(&FormParts {
+            file_key: "src/demo.py",
+            sites: &ten_sites[..2],
+            covered: &covered,
+            outcomes: &HashMap::from([("m0".into(), "killed".into())]),
+            spans: &spans,
+            digests: &digests,
+            policy: UnrecordedPolicy::CountAsSurvived,
+        });
+        assert_eq!(counted[0].killed, 1);
+        assert_eq!(counted[0].survived, 1);
+
+        // EdnCheckpointer: initial dirty_count=0 does not flush, after manual flush resets dirty_count=0.
+        let cp = EdnCheckpointer::new(&root, "src/demo.py", &ten_sites, &covered, &spans, &digests, &HashMap::new());
+        cp.flush_monotonic();
+        assert!(!root.join(".metrics/mutate/demo.edn").exists());
+        cp.record_outcome("m0", "killed");
+        cp.flush_monotonic();
+        let snap = root.join(".metrics/mutate/demo.edn");
+        assert!(snap.exists());
+        std::fs::remove_file(&snap).unwrap();
+        cp.flush_monotonic();
+        assert!(!snap.exists(), "dirty_count should have reset to 0");
+
+        // mutate_file_impl: verifies executed counts, mid-run checkpoint at 10 sites, and error paths.
+        struct Prov(Vec<Site>, HashMap<(String, String), (usize, usize, String, bool)>, HashMap<(String, String), String>);
+        impl DiscoverProvider for Prov {
+            fn language_of(&self, _p: &Path) -> Option<&'static str> { Some("python") }
+            fn is_test_filename(&self, _n: &str) -> bool { false }
+            fn skip_dirs(&self) -> &[&str] { &[] }
+            fn test_dirs(&self) -> &[&str] { &[] }
+        }
+        impl EngineProvider for Prov {
+            fn sites_in_file(&self, _: &str, _: &Path, _: &Path, _: &str) -> Vec<Site> { self.0.clone() }
+            fn form_digests(&self, _: &str, _: &Path, _: &Path) -> HashMap<(String, String), String> { self.2.clone() }
+            fn form_spans(&self, _: &str, _: &Path, _: &Path) -> FormSpanMap { self.1.clone() }
+            fn test_plan(&self, root: &Path, _: &Path, _: &str, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> (Command, PathBuf) {
+                (Command::Argv(vec!["pytest".into()]), root.to_path_buf())
+            }
+        }
+        struct SeqRunner {
+            calls: std::sync::atomic::AtomicUsize,
+            sleep_first: bool,
+            saw_midrun_edn: std::sync::atomic::AtomicBool,
+            edn_path: PathBuf,
+        }
+        impl Runner for SeqRunner {
+            fn is_verbose(&self) -> bool { false }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> crate::runner::CommandResult {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if self.sleep_first && n == 1 {
+                    std::thread::sleep(Duration::from_millis(2100));
+                }
+                if self.edn_path.exists() {
+                    self.saw_midrun_edn.store(true, std::sync::atomic::Ordering::Release);
+                }
+                crate::runner::CommandResult {
+                    code: i32::from(n == 0 || n > 1),
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: String::new(),
+                }
+            }
+        }
+
+        // Wait until first site kills m0, second survives m1 (Wait: n=0 is baseline, n=1 kills, n=2 survives):
+        // Adjust codes: n=0 baseline (code 0), n=1 kills (1), n=2..=10 survive or kill.
+        struct ExactRunner {
+            calls: std::sync::atomic::AtomicUsize,
+            edn_path: PathBuf,
+            saw_midrun_edn: std::sync::atomic::AtomicBool,
+        }
+        impl Runner for ExactRunner {
+            fn is_verbose(&self) -> bool { false }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> crate::runner::CommandResult {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(2100));
+                }
+                if n > 1 && self.edn_path.exists() {
+                    self.saw_midrun_edn.store(true, std::sync::atomic::Ordering::Release);
+                }
+                // Wait: sequential with max_workers=1 means n=0 baseline(0), n=1 site0(killed=1), n=2 site1(survived=0), ...
+                let code = if n == 0 || n == 2 { 0 } else { 1 };
+                crate::runner::CommandResult { code, timed_out: false, seconds: 0.01, output: String::new() }
+            }
+        }
+
+        fn make_opts(cov: &HashSet<usize>, no_metrics: bool) -> MutateOptions<'_> {
+            MutateOptions {
+                covered_lines: Some(cov),
+                ignore_coverage: true,
+                mutate_all: true,
+                lines: None,
+                test_command: None,
+                timeout_factor: 10.0,
+                timeout_cap: None,
+                persistent_mode: PersistentRunnerMode::Disabled,
+                mutation_warning: 50,
+                max_workers: Some(1),
+                xcode_scheme: None,
+                xcode_destination: None,
+                no_metrics,
+            }
+        }
+
+        let prov = Prov(ten_sites.clone(), spans.clone(), digests.clone());
+        let mut baselines = BaselineCache::new();
+        let cov_lines: HashSet<usize> = HashSet::from([1, 2]);
+
+        // no_metrics: true never creates .metrics/ even across 10 sites + 2.1s.
+        let r_nometrics = ExactRunner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            edn_path: snap.clone(),
+            saw_midrun_edn: std::sync::atomic::AtomicBool::new(false),
+        };
+        let res_nm = mutate_file_impl(
+            &file_path,
+            &root,
+            &r_nometrics,
+            &make_opts(&cov_lines, true),
+            &mut baselines,
+            None,
+            Some(&ten_sites[..2]),
+            None,
+            &prov,
+        );
+        assert_eq!(res_nm.executed_killed, 1);
+        assert_eq!(res_nm.executed_survived, 1);
+        assert!(!snap.exists());
+
+        // no_metrics: false writes mid-run checkpoint by 10th site (checked on workers=1 across 11 sites? Check 11 sites!).
+        let mut eleven_sites = ten_sites.clone();
+        eleven_sites.push(Site {
+            file: "src/demo.py".into(),
+            namespace: "demo".into(),
+            form_id: "defn/calc".into(),
+            name: "calc".into(),
+            line: 2,
+            start: 0,
+            end: 3,
+            original: "def".into(),
+            mutant: "def".into(),
+            category: "other".into(),
+            mutation_id: "m11".into(),
+            anchor_line: 2,
+        });
+        let prov11 = Prov(eleven_sites.clone(), spans, digests);
+        let r_metrics = ExactRunner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            edn_path: snap.clone(),
+            saw_midrun_edn: std::sync::atomic::AtomicBool::new(false),
+        };
+        let _ = std::fs::remove_dir_all(root.join(".metrics"));
+        let res_m = mutate_file_impl(
+            &file_path,
+            &root,
+            &r_metrics,
+            &make_opts(&cov_lines, false),
+            &mut BaselineCache::new(),
+            None,
+            Some(&eleven_sites),
+            None,
+            &prov11,
+        );
+        assert_eq!(res_m.executed_killed, 10);
+        assert_eq!(res_m.executed_survived, 1);
+        assert!(r_metrics.saw_midrun_edn.load(std::sync::atomic::Ordering::Acquire));
+
+        // Metrics write failure (`.metrics` is a regular file) returns baseline_failed = true.
+        let _ = std::fs::remove_dir_all(root.join(".metrics"));
+        std::fs::write(root.join(".metrics"), "not a dir").unwrap();
+        let res_write_err = mutate_file_impl(
+            &file_path,
+            &root,
+            &SeqRunner {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                sleep_first: false,
+                saw_midrun_edn: std::sync::atomic::AtomicBool::new(false),
+                edn_path: snap,
+            },
+            &make_opts(&cov_lines, false),
+            &mut baselines,
+            None,
+            Some(&ten_sites[..2]),
+            None,
+            &prov,
+        );
+        assert!(res_write_err.baseline_failed);
+        assert!(res_write_err.baseline_message.contains("Failed to write metrics"));
+
+        // Overlay error (`target` is a regular file) returns baseline_failed = true.
+        std::fs::write(root.join("target"), "not a dir").unwrap();
+        let res_overlay_err = mutate_file_impl(
+            &file_path,
+            &root,
+            &SeqRunner {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                sleep_first: false,
+                saw_midrun_edn: std::sync::atomic::AtomicBool::new(false),
+                edn_path: PathBuf::new(),
+            },
+            &make_opts(&cov_lines, true),
+            &mut baselines,
+            None,
+            Some(&ten_sites[..1]),
+            None,
+            &prov,
+        );
+        assert!(res_overlay_err.baseline_failed);
+        assert!(res_overlay_err.baseline_message.contains("Worker overlay error"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
