@@ -64,8 +64,8 @@ Bundled skills under `skills/` preconfigure AI coding agents to pass `--json`, `
 
 | Skill | Purpose | Default CLI Flags | License |
 | --- | --- | --- | --- |
-| [`skills/ub-mode/`](skills/ub-mode/README.md) | Incremental coding discipline across `crapper`, `dryer`, and `mutator` | `--changed-functions`, `dryer --focus-changed`, `mutator --scan --changed-lines --json`, `--no-metrics` | MIT ([LICENSE](skills/ub-mode/LICENSE)) |
-| [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) | Read-only quality verification after scoped code changes | `crapper --changed-functions --json`, `dryer --focus-changed --threshold 0.8`, `mutator --scan --changed-lines --no-metrics --json` | 0BSD ([LICENSE](LICENSE)) |
+| [`skills/ub-mode/`](skills/ub-mode/README.md) | Manual incremental coding discipline (`/ub-mode`, `disable-model-invocation: true`) across `crapper`, `dryer`, and `mutator` | `--changed-functions --json --threshold 10`, `dryer --focus-changed`, `mutator --scan --changed-lines --json`, `--no-metrics` | MIT ([LICENSE](skills/ub-mode/LICENSE)) |
+| [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) | Model-invoked read-only quality verification after scoped code changes (CLI reference in [`references/ub-tools.md`](skills/ub-quality-gate/references/ub-tools.md)) | `crapper --changed-functions --no-metrics --json --threshold 10`, `dryer --focus-changed --threshold 0.8`, `mutator --scan --changed-lines --no-metrics --json` | 0BSD ([LICENSE](LICENSE)) |
 
 Install both skills into your agent's skills directory (for example `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.gemini/skills/`, or `~/.grok/skills/`).
 

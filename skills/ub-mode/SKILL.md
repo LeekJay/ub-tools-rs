@@ -1,9 +1,7 @@
 ---
 name: ub-mode
-description: >
-  Follow the reduced principles when writing or changing code. Every change
-  follows First Make it Work, then Then Make it Right, then Follow Practice.
-  Use when the user runs /ub-mode or asks for the reduced principles.
+description: Follow the reduced principles (First Make it Work, Then Make it Right, Follow Practice) paired with crapper, dryer, and mutator.
+disable-model-invocation: true
 ---
 
 # ub-mode
@@ -11,7 +9,7 @@ description: >
 Every time you are asked to make a change follow:
 * First Make it Work.
 * Then Make it Right.
-* Follow Practice
+* Follow Practice.
 
 # First Make it Work
 
@@ -107,18 +105,22 @@ Every time you are asked to make a change follow:
 
 ## Crapper
 
-* Use the crapper tool (`--changed-functions --json`, adding `--base <ref>` for committed branch diffs; implies `--no-metrics` to keep `.metrics/` intact and notes untouched legacy debt on `stderr`; use `--changed` or target paths for whole-file scans).
-* Reduce each function under  CRAP 10 by splitting it, by testing it, or both.
+* Run `crapper --changed-functions --json --threshold 10` (add `--base <ref>` for committed branch diffs; implies `--no-metrics` and notes untouched legacy debt on `stderr`). Fall back to `--changed` or target paths for whole-file scans.
+* Refresh coverage if `crapper` warns on `stderr` that coverage reports are older than the analyzed sources.
+* Reduce each function under CRAP 10 by splitting it, testing it, or both.
 * Consider whether case statements are worth reducing.
 
 ## Dryer
 
-* Use the dryer tool (`--focus-changed --threshold 0.8 --json`, adding `--base <ref>` for committed branch diffs; implies `--no-metrics` while still scanning full target scope and focusing output on changed lines; omit `--focus-changed` for full-repo audits) to eliminate duplication that ranks 0.8 or above.
+* Run `dryer --focus-changed --threshold 0.8 --json` across the target source root (add `--base <ref>` for committed branch diffs; implies `--no-metrics` and focuses output on changed lines). Omit `--focus-changed` for full-repo audits.
+* Eliminate unintended duplication that ranks 0.8 or above.
 
 ## Mutator
 
-* Use the mutator tool (run `--scan --changed-lines --json` first to inspect touched sites, adding `--base <ref>` for committed diffs, exclude logging, telemetry, and non-decision boilerplate, then pass `--json` with `--lines` targeting only changed branch and decision logic; add `--no-metrics` for read-only intermediate checks).
-* When the default test suite is slow, pass `--test-command` scoped to the matching unit test file (Vitest and `vp test` automatically scope via the import graph, inject `--bail=1` / single-worker, and reuse persistent Vitest workers unless `--no-persistent-runner` is passed; set `--timeout <seconds>` to cap runaway mutants); if high-risk sites exceed a ~2 to 3 minute batch (`selected_sites * single_run_seconds / workers`), split them into sequential `--lines` batches rather than skipping risky branches or weakening assertions.
+* Scan touched sites first with `mutator --scan --changed-lines --json` (add `--base <ref>` for committed diffs). Exclude logging, telemetry, formatting, and non-decision boilerplate.
+* Run `mutator --lines <n,n,...> --json` targeting only changed branch and decision logic. Add `--no-metrics` for read-only intermediate checks.
+* Vitest and `vp test` repos automatically scope related tests via the import graph, inject `--bail=1` and single-worker mode, and reuse persistent Vitest workers (opt out with `--no-persistent-runner`). For other slow runners, pass `--test-command` scoped to the matching unit test file, and set `--timeout <seconds>` to cap runaway mutants.
+* If high-risk sites exceed a ~2 to 3 minute batch (`selected_sites * single_run_seconds / workers`), split them into sequential `--lines` batches instead of skipping risky branches or weakening assertions.
 * Cover the uncovered.
 * Kill the survivors.
 * Delete dead code.

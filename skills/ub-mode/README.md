@@ -17,13 +17,13 @@ Modeled on [unclebob/ub-mode](https://github.com/unclebob/ub-mode) and loosely b
 
 ## Companion Tools and Flags
 
-`SKILL.md` preconfigures the companion CLIs with `ub-tools-rs` flags so agents scope checks to changed files and parse structured JSON without leaving noisy artifacts behind.
+`SKILL.md` sets `disable-model-invocation: true` so `ub-mode` activates only when you invoke `/ub-mode` explicitly, keeping ambient context load at zero. It preconfigures the companion CLIs with `ub-tools-rs` flags so agents scope checks to changed files and parse structured JSON without leaving noisy artifacts behind.
 
 | Tool | Local Crate | Configured Flags in `SKILL.md` | Upstream |
 | --- | --- | --- | --- |
-| `crapper` | [`crates/crapper`](../../crates/crapper) | `--changed-functions --json` (implies `--no-metrics`, optional `--base <ref>`, surfaces legacy debt on `stderr`) | [unclebob/crapper](https://github.com/unclebob/crapper) |
+| `crapper` | [`crates/crapper`](../../crates/crapper) | `--changed-functions --json --threshold 10` (implies `--no-metrics`, optional `--base <ref>`, surfaces legacy debt and stale coverage warnings on `stderr`) | [unclebob/crapper](https://github.com/unclebob/crapper) |
 | `dryer` | [`crates/dryer`](../../crates/dryer) | `--focus-changed --threshold 0.8 --json` (implies `--no-metrics`, optional `--base <ref>`) | [unclebob/dryer](https://github.com/unclebob/dryer) |
-| `mutator` | [`crates/mutator`](../../crates/mutator) | `--scan --changed-lines --json` first to filter out non-decision lines, then `--json` with `--lines`, scoped `--test-command`, and optional `--no-metrics` | [unclebob/mutator](https://github.com/unclebob/mutator) |
+| `mutator` | [`crates/mutator`](../../crates/mutator) | `--scan --changed-lines --json` first to filter out non-decision lines, then `--lines` and `--json` (automatic Vitest / `vp test` persistent runner and import-graph scoping unless `--no-persistent-runner`, scoped `--test-command`, `--timeout <seconds>`, and optional `--no-metrics`) | [unclebob/mutator](https://github.com/unclebob/mutator) |
 | `uml-viewer` | External companion | Visualizes `.metrics/` components, coverage, CRAP, mutation scores, and dependencies | [unclebob/uml-viewer](https://github.com/unclebob/uml-viewer) |
 
 ## Installation
