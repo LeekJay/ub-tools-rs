@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::lock::normalize_repo_path;
 
@@ -9,6 +10,15 @@ use crate::lock::normalize_repo_path;
 pub struct GitCommandError {
     pub code: i32,
     pub message: String,
+}
+
+/// Snapshot of working-tree and diff changes under `root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitChangedSnapshot {
+    pub repo_root: PathBuf,
+    pub changed: Vec<(PathBuf, ChangedLines)>,
+    pub deleted: Vec<PathBuf>,
+    pub unborn_head: bool,
 }
 
 /// Changed lines within a source file returned by git diff inspection.
@@ -129,6 +139,39 @@ pub fn parse_diff_line_ranges(diff_bytes: &[u8]) -> HashMap<String, Vec<(usize, 
     ranges_by_file
 }
 
+/// Parse zero-context unified diff output (`git diff -U0 --no-prefix`) for deleted files.
+pub fn parse_diff_deleted_files(diff_bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(diff_bytes);
+    let mut deleted = Vec::new();
+    let mut old_path: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("diff --git ") {
+            old_path = None;
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("--- ") {
+            let cleaned = raw_path.strip_suffix('\t').unwrap_or(raw_path);
+            old_path = if cleaned == "/dev/null" {
+                None
+            } else {
+                Some(cleaned.to_string())
+            };
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("+++ ") {
+            let cleaned = raw_path.strip_suffix('\t').unwrap_or(raw_path);
+            if cleaned == "/dev/null"
+                && let Some(path) = old_path.take()
+            {
+                deleted.push(path);
+            }
+        }
+    }
+    deleted
+}
+
 fn merge_changed_entry(
     map: &mut BTreeMap<PathBuf, ChangedLines>,
     path: PathBuf,
@@ -146,14 +189,14 @@ fn merge_changed_entry(
     }
 }
 
-/// Collect git-changed and untracked files under `root`, mapped to their changed 1-based line ranges.
+/// Collect git-changed, untracked, and deleted files under `root` in a single git pass.
 ///
 /// When `base` is `None`, compares `HEAD` (or unborn working tree) against the working tree;
 /// when `Some(ref_name)` is provided, compares `<ref_name>` against the working tree.
-pub fn git_changed_lines(
+pub fn git_changed_snapshot(
     root: &Path,
     base: Option<&str>,
-) -> Result<Vec<(PathBuf, ChangedLines)>, GitCommandError> {
+) -> Result<GitChangedSnapshot, GitCommandError> {
     let diff_target = base.unwrap_or("HEAD");
     let ((top_code, top_out, top_err), (st_code, st_out, st_err), (diff_code, diff_out, diff_err)) =
         std::thread::scope(|scope| {
@@ -216,12 +259,22 @@ pub fn git_changed_lines(
     }
 
     let top = PathBuf::from(String::from_utf8_lossy(&top_out).trim());
+    let repo_root = normalize_repo_path(&top);
     let limit = normalize_repo_path(root);
     let mut map: BTreeMap<PathBuf, ChangedLines> = BTreeMap::new();
+    let mut deleted_set: BTreeSet<PathBuf> = BTreeSet::new();
 
     for entry in st_out.split(|&b| b == 0) {
         if entry.len() < 4 {
             continue;
+        }
+        let rel_str = String::from_utf8_lossy(&entry[3..]);
+        let path = normalize_repo_path(&top.join(rel_str.as_ref()));
+        if !path.starts_with(&limit) {
+            continue;
+        }
+        if base.is_none() && !unborn_head && entry[0] == b'D' && !path.is_file() {
+            deleted_set.insert(path.clone());
         }
         let is_untracked = entry.starts_with(b"?? ");
         if !is_untracked && !unborn_head {
@@ -230,15 +283,18 @@ pub fn git_changed_lines(
         if unborn_head && entry[..2].contains(&b'D') {
             continue;
         }
-        let rel_str = String::from_utf8_lossy(&entry[3..]);
-        let path = normalize_repo_path(&top.join(rel_str.as_ref()));
-        if path.is_file() && path.starts_with(&limit) {
+        if path.is_file() {
             merge_changed_entry(&mut map, path, ChangedLines::All);
         }
     }
 
     if unborn_head {
-        return Ok(map.into_iter().collect());
+        return Ok(GitChangedSnapshot {
+            repo_root,
+            changed: map.into_iter().collect(),
+            deleted: Vec::new(),
+            unborn_head: true,
+        });
     }
 
     for (rel, ranges) in parse_diff_line_ranges(&diff_out) {
@@ -251,7 +307,131 @@ pub fn git_changed_lines(
         }
     }
 
-    Ok(map.into_iter().collect())
+    for rel in parse_diff_deleted_files(&diff_out) {
+        let path = normalize_repo_path(&top.join(&rel));
+        if path.starts_with(&limit) {
+            deleted_set.insert(path);
+        }
+    }
+
+    Ok(GitChangedSnapshot {
+        repo_root,
+        changed: map.into_iter().collect(),
+        deleted: deleted_set.into_iter().collect(),
+        unborn_head: false,
+    })
+}
+
+/// Collect git-changed and untracked files under `root`, mapped to their changed 1-based line ranges.
+///
+/// When `base` is `None`, compares `HEAD` (or unborn working tree) against the working tree;
+/// when `Some(ref_name)` is provided, compares `<ref_name>` against the working tree.
+pub fn git_changed_lines(
+    root: &Path,
+    base: Option<&str>,
+) -> Result<Vec<(PathBuf, ChangedLines)>, GitCommandError> {
+    Ok(git_changed_snapshot(root, base)?.changed)
+}
+
+/// Fetch multiple file contents at `rev` using a single `git cat-file --batch` subprocess.
+pub fn git_show_files_batch(
+    root: &Path,
+    rev: &str,
+    rel_posix_paths: &[String],
+) -> HashMap<String, String> {
+    if rel_posix_paths.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut unique: Vec<&str> = Vec::with_capacity(rel_posix_paths.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(rel_posix_paths.len());
+    for path in rel_posix_paths {
+        if seen.insert(path.as_str()) {
+            unique.push(path.as_str());
+        }
+    }
+
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return HashMap::new();
+    };
+
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return HashMap::new();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return HashMap::new();
+    };
+
+    let mut out = HashMap::new();
+    let reqs = unique.as_slice();
+    std::thread::scope(|scope| {
+        let writer_handle = scope.spawn(move || {
+            let mut writer = BufWriter::new(stdin);
+            for rel in reqs {
+                if writeln!(writer, "{rev}:{rel}").is_err() {
+                    break;
+                }
+            }
+            let _ = writer.flush();
+            drop(writer);
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut header_buf = Vec::new();
+        for rel in reqs {
+            header_buf.clear();
+            let Ok(read_bytes) = reader.read_until(b'\n', &mut header_buf) else {
+                break;
+            };
+            if read_bytes == 0 {
+                break;
+            }
+            let header = String::from_utf8_lossy(&header_buf);
+            let header = header.trim_end_matches(['\r', '\n']);
+            let Some((rest, size_str)) = header.rsplit_once(' ') else {
+                continue;
+            };
+            let Ok(size) = size_str.parse::<usize>() else {
+                continue;
+            };
+            let Some((_, obj_type)) = rest.rsplit_once(' ') else {
+                continue;
+            };
+            if !matches!(obj_type, "blob" | "tree" | "commit" | "tag") {
+                continue;
+            }
+
+            let mut blob = vec![0u8; size];
+            if reader.read_exact(&mut blob).is_err() {
+                break;
+            }
+            let mut trailer = [0u8; 1];
+            if reader.read_exact(&mut trailer).is_err() {
+                break;
+            }
+            if obj_type == "blob" {
+                out.insert((*rel).to_string(), String::from_utf8_lossy(&blob).into_owned());
+            }
+        }
+
+        let _ = writer_handle.join();
+    });
+
+    let _ = child.wait();
+    out
 }
 
 /// Collect added, modified, and untracked files under `root` from `git status -z`.
@@ -468,5 +648,81 @@ mod tests {
             base_lines.get(&normalize_repo_path(&added)),
             Some(&ChangedLines::Ranges(vec![(1, 1)]))
         );
+    }
+
+    #[test]
+    fn snapshot_tracks_deleted_files_and_batch_show_reads_base_blobs() {
+        let diff = concat!(
+            "diff --git src/kept.rs src/kept.rs\n",
+            "--- src/kept.rs\n",
+            "+++ src/kept.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "diff --git src/removed.ts /dev/null\n",
+            "deleted file mode 100644\n",
+            "--- src/removed.ts\t\n",
+            "+++ /dev/null\n",
+            "diff --git src/added.rs src/added.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ src/added.rs\n",
+        );
+        assert_eq!(
+            parse_diff_deleted_files(diff.as_bytes()),
+            vec!["src/removed.ts".to_string()]
+        );
+
+        let repo = temp_dir("snapshot_batch");
+        let root = &repo.0;
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        git_ok(root, &["init"]);
+        git_ok(root, &["config", "user.email", "dev@example.com"]);
+        git_ok(root, &["config", "user.name", "Dev"]);
+
+        let keep = root.join("src/keep.ts");
+        let gone = root.join("src/gone.ts");
+        let utf8 = root.join("src/utf8.txt");
+        std::fs::write(&keep, "export const a = 1;\n").unwrap();
+        std::fs::write(&gone, "export function goneFn() { return 42; }\n").unwrap();
+        std::fs::write(&utf8, "你好，世界\nline2\n").unwrap();
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-m", "init"]);
+
+        std::fs::write(&keep, "export const a = 2;\n").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let added = root.join("src/new.ts");
+        std::fs::write(&added, "export const n = 3;\n").unwrap();
+
+        let snap = git_changed_snapshot(root, None).unwrap();
+        assert!(!snap.unborn_head);
+        assert_eq!(snap.deleted, vec![normalize_repo_path(&gone)]);
+        let changed_paths: HashSet<PathBuf> = snap.changed.into_iter().map(|(p, _)| p).collect();
+        assert!(changed_paths.contains(&normalize_repo_path(&keep)));
+        assert!(changed_paths.contains(&normalize_repo_path(&added)));
+
+        let batch = git_show_files_batch(
+            root,
+            "HEAD",
+            &[
+                "src/keep.ts".to_string(),
+                "src/gone.ts".to_string(),
+                "src/utf8.txt".to_string(),
+                "src/missing.ts".to_string(),
+                "src/keep.ts".to_string(),
+            ],
+        );
+        assert_eq!(
+            batch.get("src/keep.ts").map(String::as_str),
+            Some("export const a = 1;\n")
+        );
+        assert_eq!(
+            batch.get("src/gone.ts").map(String::as_str),
+            Some("export function goneFn() { return 42; }\n")
+        );
+        assert_eq!(
+            batch.get("src/utf8.txt").map(String::as_str),
+            Some("你好，世界\nline2\n")
+        );
+        assert!(!batch.contains_key("src/missing.ts"));
+        assert!(git_show_files_batch(root, "HEAD", &[]).is_empty());
     }
 }

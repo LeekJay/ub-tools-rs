@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/crapper", "crates/dryer", "crates/mutator", "crates/ub-runtime"]
+members = ["crates/crapper", "crates/dryer", "crates/mutator", "crates/ub-check", "crates/ub-runtime"]
 resolver = "3"
 
 [profile.release]

@@ -13,7 +13,8 @@ pub use cache::{
     file_mtime_size, load_cache_file, repo_cache_path, save_cache_file,
 };
 pub use git::{
-    ChangedLines, GitCommandError, git_changed_files, git_changed_lines, parse_diff_line_ranges,
+    ChangedLines, GitChangedSnapshot, GitCommandError, git_changed_files, git_changed_lines,
+    git_changed_snapshot, git_show_files_batch, parse_diff_deleted_files, parse_diff_line_ranges,
     run_git,
 };
 pub use lock::{
