@@ -24,7 +24,7 @@ use crate::report::{
     MutateReport, format_mutate_json, format_results, format_scan, format_scan_json,
     format_site_log,
 };
-use crate::runner::CommandRunner;
+use crate::runner::{CommandRunner, PersistentRunnerMode};
 use crate::sources::{DiscoverProvider, is_mutable_source, is_skipped_test, iter_source_files};
 use crate::workers::WorkerContext;
 
@@ -93,6 +93,10 @@ Options:
   --timeout-factor <number>     Mutant timeout, as a multiple of the baseline
                                 duration. Default: 10. The timeout is at least
                                 2 seconds.
+  --timeout <seconds>           Hard upper bound on per-mutant timeout in
+                                seconds.
+  --no-persistent-runner        Disable persistent Vitest worker reuse and run
+                                one subprocess per mutant.
   --mutation-warning <number>   Warn when a file selects more covered sites
                                 than this. Default: 50.
   --max-workers <number>        Run at most this many mutants of one file at
@@ -193,6 +197,8 @@ pub struct Options {
     pub xcode_scheme: Option<String>,
     pub xcode_destination: Option<String>,
     pub timeout_factor: f64,
+    pub timeout: Option<f64>,
+    pub no_persistent_runner: bool,
     pub mutation_warning: i64,
     pub max_workers: Option<usize>,
     pub changed: bool,
@@ -224,6 +230,8 @@ impl Default for Options {
             xcode_scheme: None,
             xcode_destination: None,
             timeout_factor: 10.0,
+            timeout: None,
+            no_persistent_runner: false,
             mutation_warning: 50,
             max_workers: None,
             changed: false,
@@ -368,6 +376,27 @@ fn parse_lines(value: &str) -> Result<HashSet<usize>, String> {
     Ok(found)
 }
 
+fn parse_positive_float(raw: &str, option: &str) -> Result<f64, String> {
+    let val = raw.parse::<f64>().map_err(|_| {
+        format!(
+            "could not convert string to float: {}",
+            python_repr_str(raw)
+        )
+    })?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("{option} requires a positive number"));
+    }
+    Ok(val)
+}
+
+fn env_no_persistent_runner() -> bool {
+    let Ok(raw) = std::env::var("UB_TOOLS_NO_PERSISTENT_RUNNER") else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+}
+
 fn help_error(msg: impl AsRef<str>, help: &str) -> Options {
     Options {
         action: "help".to_string(),
@@ -375,6 +404,166 @@ fn help_error(msg: impl AsRef<str>, help: &str) -> Options {
         exit_code: 1,
         ..Default::default()
     }
+}
+
+fn parse_mutation_warning(raw: &str) -> Result<i64, String> {
+    match parse_python_int(raw) {
+        Ok(PythonInt::Valid(n)) => Ok(n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64),
+        Ok(PythonInt::PositiveOverflow) => Ok(i64::MAX),
+        Ok(PythonInt::NegativeOverflow) => Ok(i64::MIN),
+        Err(()) => Err(format!(
+            "invalid literal for int() with base 10: {}",
+            python_repr_str(raw)
+        )),
+    }
+}
+
+fn apply_cli_mode_flag(options: &mut Options, arg: &str) -> bool {
+    match arg {
+        "--no-persistent-runner" => options.no_persistent_runner = true,
+        "--no-coverage" => options.no_coverage = true,
+        "--use-existing-coverage" | "--reuse-coverage" => options.use_existing_coverage = true,
+        "--scan" => options.scan = true,
+        "--mutate-all" => options.mutate_all = true,
+        "--since-last-run" => options.since_last_run = true,
+        _ => return false,
+    }
+    true
+}
+
+fn apply_cli_output_flag(options: &mut Options, arg: &str) -> bool {
+    match arg {
+        "--changed" => options.changed = true,
+        "--changed-lines" => options.changed_lines = true,
+        "--verbose" => options.verbose = true,
+        "--json" => options.json = true,
+        "--no-metrics" => options.no_metrics = true,
+        "--no-cache" => options.no_cache = true,
+        _ => return false,
+    }
+    true
+}
+
+fn string_option_slot<'a>(options: &'a mut Options, arg: &str) -> Option<&'a mut Option<String>> {
+    match arg {
+        "--coverage-command" => Some(&mut options.coverage_command),
+        "--test-command" => Some(&mut options.test_command),
+        "--xcode-scheme" => Some(&mut options.xcode_scheme),
+        "--xcode-destination" => Some(&mut options.xcode_destination),
+        "--base" => Some(&mut options.base),
+        _ => None,
+    }
+}
+
+fn apply_cli_string_flag(
+    options: &mut Options,
+    args: &[String],
+    index: usize,
+    arg: &str,
+) -> Result<bool, String> {
+    if matches!(arg, "-s" | "--source-root") {
+        options.source_roots.push(take(args, index, arg)?.to_string());
+        return Ok(true);
+    }
+    if arg == "--root" {
+        options.project_root = PathBuf::from(take(args, index, arg)?);
+        return Ok(true);
+    }
+    let Some(slot) = string_option_slot(options, arg) else {
+        return Ok(false);
+    };
+    *slot = Some(take(args, index, arg)?.to_string());
+    Ok(true)
+}
+
+fn apply_timeout_numeric_value(options: &mut Options, arg: &str, raw: &str) -> Result<bool, String> {
+    match arg {
+        "--timeout-factor" => {
+            options.timeout_factor = parse_positive_float(raw, "--timeout-factor")?;
+        }
+        "--timeout" => options.timeout = Some(parse_positive_float(raw, "--timeout")?),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn apply_count_numeric_value(options: &mut Options, arg: &str, raw: &str) -> Result<bool, String> {
+    match arg {
+        "--mutation-warning" => options.mutation_warning = parse_mutation_warning(raw)?,
+        "--max-workers" => options.max_workers = Some(parse_workers(raw)?),
+        "--lines" => options.lines = Some(parse_lines(raw)?),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn apply_cli_numeric_flag(
+    options: &mut Options,
+    args: &[String],
+    index: usize,
+    arg: &str,
+) -> Result<bool, String> {
+    const NUMERIC_FLAGS: &[&str] = &[
+        "--timeout-factor",
+        "--timeout",
+        "--mutation-warning",
+        "--max-workers",
+        "--lines",
+    ];
+    if !NUMERIC_FLAGS.contains(&arg) {
+        return Ok(false);
+    }
+    let raw = take(args, index, arg)?;
+    if !apply_timeout_numeric_value(options, arg, raw)? {
+        apply_count_numeric_value(options, arg, raw)?;
+    }
+    Ok(true)
+}
+
+fn apply_cli_arg(options: &mut Options, args: &[String], index: &mut usize) -> Result<(), String> {
+    let arg = args[*index].as_str();
+    if apply_cli_mode_flag(options, arg) || apply_cli_output_flag(options, arg) {
+        *index += 1;
+        return Ok(());
+    }
+    if apply_cli_string_flag(options, args, *index, arg)?
+        || apply_cli_numeric_flag(options, args, *index, arg)?
+    {
+        *index += 2;
+        return Ok(());
+    }
+    if arg.starts_with('-') {
+        return Err(format!("Unknown option: {arg}"));
+    }
+    options.positionals.push(arg.to_string());
+    *index += 1;
+    Ok(())
+}
+
+fn check_mode_conflicts(options: &Options) -> Result<(), &'static str> {
+    if options.mutate_all && options.since_last_run {
+        return Err("--mutate-all cannot be combined with --since-last-run");
+    }
+    if options.no_coverage && options.coverage_command.is_some() {
+        return Err("--no-coverage cannot be combined with --coverage-command");
+    }
+    if options.scan && options.mutate_all {
+        return Err("--scan cannot be combined with --mutate-all");
+    }
+    Ok(())
+}
+
+fn check_scope_conflicts(options: &Options) -> Result<(), &'static str> {
+    if options.scan && options.max_workers.is_some() {
+        return Err("--scan cannot be combined with --max-workers");
+    }
+    if options.base.is_some() && !options.changed && !options.changed_lines {
+        return Err("--base requires --changed or --changed-lines");
+    }
+    if options.changed_lines && options.lines.is_some() {
+        return Err("--changed-lines cannot be combined with --lines");
+    }
+    Ok(())
 }
 
 /// Parse CLI arguments using exact Python `mutator.cli.parse_args` rules.
@@ -390,164 +579,17 @@ pub fn parse_args_with_help(args: &[String], help: &str) -> Options {
 
     let mut options = Options::default();
     let mut index = 0usize;
-    let parsed: Result<(), String> = (|| {
-        while index < args.len() {
-            let arg = args[index].as_str();
-            match arg {
-                "-s" | "--source-root" => {
-                    options
-                        .source_roots
-                        .push(take(args, index, arg)?.to_string());
-                    index += 2;
-                }
-                "--root" => {
-                    options.project_root = PathBuf::from(take(args, index, arg)?);
-                    index += 2;
-                }
-                "--coverage-command" => {
-                    options.coverage_command = Some(take(args, index, arg)?.to_string());
-                    index += 2;
-                }
-                "--test-command" => {
-                    options.test_command = Some(take(args, index, arg)?.to_string());
-                    index += 2;
-                }
-                "--xcode-scheme" => {
-                    options.xcode_scheme = Some(take(args, index, arg)?.to_string());
-                    index += 2;
-                }
-                "--xcode-destination" => {
-                    options.xcode_destination = Some(take(args, index, arg)?.to_string());
-                    index += 2;
-                }
-                "--timeout-factor" => {
-                    let raw = take(args, index, arg)?;
-                    let val = raw.parse::<f64>().map_err(|_| {
-                        format!(
-                            "could not convert string to float: {}",
-                            python_repr_str(raw)
-                        )
-                    })?;
-                    if val.is_nan() || val <= 0.0 {
-                        return Err("--timeout-factor requires a positive number".to_string());
-                    }
-                    options.timeout_factor = val;
-                    index += 2;
-                }
-                "--mutation-warning" => {
-                    let raw = take(args, index, arg)?;
-                    options.mutation_warning = match parse_python_int(raw) {
-                        Ok(PythonInt::Valid(n)) => {
-                            n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-                        }
-                        Ok(PythonInt::PositiveOverflow) => i64::MAX,
-                        Ok(PythonInt::NegativeOverflow) => i64::MIN,
-                        Err(()) => {
-                            return Err(format!(
-                                "invalid literal for int() with base 10: {}",
-                                python_repr_str(raw)
-                            ));
-                        }
-                    };
-                    index += 2;
-                }
-                "--max-workers" => {
-                    options.max_workers = Some(parse_workers(take(args, index, arg)?)?);
-                    index += 2;
-                }
-                "--lines" => {
-                    options.lines = Some(parse_lines(take(args, index, arg)?)?);
-                    index += 2;
-                }
-                "--no-coverage" => {
-                    options.no_coverage = true;
-                    index += 1;
-                }
-                "--use-existing-coverage" | "--reuse-coverage" => {
-                    options.use_existing_coverage = true;
-                    index += 1;
-                }
-                "--changed" => {
-                    options.changed = true;
-                    index += 1;
-                }
-                "--changed-lines" => {
-                    options.changed_lines = true;
-                    index += 1;
-                }
-                "--base" => {
-                    options.base = Some(take(args, index, arg)?.to_string());
-                    index += 2;
-                }
-                "--scan" => {
-                    options.scan = true;
-                    index += 1;
-                }
-                "--mutate-all" => {
-                    options.mutate_all = true;
-                    index += 1;
-                }
-                "--since-last-run" => {
-                    options.since_last_run = true;
-                    index += 1;
-                }
-                "--verbose" => {
-                    options.verbose = true;
-                    index += 1;
-                }
-                "--json" => {
-                    options.json = true;
-                    index += 1;
-                }
-                "--no-metrics" => {
-                    options.no_metrics = true;
-                    index += 1;
-                }
-                "--no-cache" => {
-                    options.no_cache = true;
-                    index += 1;
-                }
-                _ if arg.starts_with('-') => {
-                    return Err(format!("Unknown option: {arg}"));
-                }
-                _ => {
-                    options.positionals.push(arg.to_string());
-                    index += 1;
-                }
-            }
+    while index < args.len() {
+        if let Err(err) = apply_cli_arg(&mut options, args, &mut index) {
+            return help_error(err, help);
         }
-        Ok(())
-    })();
-
-    if let Err(err) = parsed {
+    }
+    if let Err(err) = check_mode_conflicts(&options).and_then(|()| check_scope_conflicts(&options)) {
         return help_error(err, help);
-    }
-    if options.mutate_all && options.since_last_run {
-        return help_error(
-            "--mutate-all cannot be combined with --since-last-run",
-            help,
-        );
-    }
-    if options.no_coverage && options.coverage_command.is_some() {
-        return help_error(
-            "--no-coverage cannot be combined with --coverage-command",
-            help,
-        );
-    }
-    if options.scan && options.mutate_all {
-        return help_error("--scan cannot be combined with --mutate-all", help);
-    }
-    if options.scan && options.max_workers.is_some() {
-        return help_error("--scan cannot be combined with --max-workers", help);
-    }
-    if options.base.is_some() && !options.changed && !options.changed_lines {
-        return help_error("--base requires --changed or --changed-lines", help);
-    }
-    if options.changed_lines && options.lines.is_some() {
-        return help_error("--changed-lines cannot be combined with --lines", help);
     }
     options.no_metrics = options.no_metrics || ub_runtime::env_no_metrics();
     options.no_cache = options.no_cache || ub_runtime::env_no_cache();
+    options.no_persistent_runner = options.no_persistent_runner || env_no_persistent_runner();
     options
 }
 
@@ -1196,6 +1238,166 @@ fn log_written_paths(written: &[String], out: &mut dyn IoWrite) {
     }
 }
 
+fn mutant_word(count: usize) -> &'static str {
+    if count == 1 { "mutant" } else { "mutants" }
+}
+
+fn push_cache_miss(
+    session: &CacheSession,
+    lookup: FileCacheLookup<'_>,
+    result: &RunResult,
+    misses: &mut Vec<(String, CachedSites)>,
+) {
+    if !session.enabled()
+        || lookup.cached_sites.is_some()
+        || !result.skipped.is_empty()
+        || result.baseline_failed
+    {
+        return;
+    }
+    if let (Some(st), Some(fk)) = (lookup.stamp, lookup.file_key) {
+        misses.push((
+            lookup.canonical_key,
+            CachedSites {
+                stamp: st,
+                file_key: fk,
+                language: lookup.language.to_string(),
+                sites: result.sites.clone(),
+            },
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate_single_file<P: CliProvider + Sync>(
+    options: &Options,
+    root: &Path,
+    path: &Path,
+    changed_lines: Option<&HashMap<String, ChangedLines>>,
+    session: &CacheSession,
+    manifests: &mut ManifestStampCache,
+    runner: &CommandRunner,
+    baselines: &mut BaselineCache,
+    history_index: &HistoryIndex,
+    empty_history: &History,
+    worker_ctx: &mut WorkerContext,
+    provider: &P,
+    active_keys: &mut HashSet<String>,
+    misses: &mut Vec<(String, CachedSites)>,
+    acc: &mut MutateAccumulator,
+) {
+    let cov = coverage_for(options, root, path, provider);
+    let lookup = lookup_file_cache_resolved(session, manifests, path, root, provider);
+    let history = lookup
+        .file_key
+        .as_deref()
+        .and_then(|key| history_index.get(key))
+        .unwrap_or(empty_history);
+    let eff_lines = effective_lines(options.lines.as_ref(), lookup.file_key.as_deref(), changed_lines);
+    let opts = MutateOptions {
+        covered_lines: cov.as_ref(),
+        ignore_coverage: options.no_coverage,
+        mutate_all: options.mutate_all,
+        lines: eff_lines.as_deref(),
+        test_command: options.test_command.as_deref(),
+        timeout_factor: options.timeout_factor,
+        timeout_cap: options.timeout,
+        persistent_mode: if options.no_persistent_runner {
+            PersistentRunnerMode::Disabled
+        } else {
+            PersistentRunnerMode::Auto
+        },
+        mutation_warning: options.mutation_warning,
+        max_workers: options.max_workers,
+        xcode_scheme: options.xcode_scheme.as_deref(),
+        xcode_destination: options.xcode_destination.as_deref(),
+        no_metrics: options.no_metrics,
+    };
+    let result = mutate_file_cached_with_context(
+        path,
+        root,
+        runner,
+        &opts,
+        baselines,
+        history,
+        lookup.cached_sites,
+        worker_ctx,
+        provider,
+    );
+    active_keys.insert(lookup.canonical_key.clone());
+    push_cache_miss(session, lookup, &result, misses);
+    record_result(result, options.json, eff_lines.as_deref(), acc);
+}
+
+fn emit_mutate_output(options: &Options, acc: &MutateAccumulator) {
+    if options.json {
+        let report = MutateReport {
+            forms: &acc.forms,
+            sites: &acc.sites,
+            written: &acc.written,
+            skipped: &acc.skipped,
+            executed_killed: acc.executed_killed,
+            executed_survived: acc.executed_survived,
+            baseline_failed: acc.baseline_failed,
+            scoped: options.lines.is_some() || options.changed_lines,
+        };
+        write_stdout_bytes(format_mutate_json(&report).as_bytes());
+    } else if !acc.forms.is_empty() {
+        write_stdout_bytes(format_results(&acc.forms).as_bytes());
+    }
+    log_written_paths(&acc.written, &mut std::io::stderr());
+}
+
+fn log_survived_summary(
+    run_killed: usize,
+    run_survived: usize,
+    total_killed: usize,
+    total_survived: usize,
+    total_uncovered: usize,
+) {
+    let carried_survived = total_survived.saturating_sub(run_survived);
+    let run_word = mutant_word(run_survived);
+    let cf_word = mutant_word(carried_survived);
+    if run_survived == 0 && carried_survived > 0 {
+        let rk_word = mutant_word(run_killed);
+        eprintln!(
+            "[mutator] FAIL (exit 3): this run killed {run_killed}/{run_killed} executed {rk_word} (0 survived); {carried_survived} carried-forward {cf_word} from prior .metrics/mutate snapshots caused exit 3 (total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered})."
+        );
+    } else if carried_survived > 0 {
+        eprintln!(
+            "[mutator] FAIL (exit 3): this run had {run_survived} {run_word} survive (this run: killed={run_killed}, survived={run_survived}; plus {carried_survived} carried-forward {cf_word}; total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
+        );
+    } else {
+        eprintln!(
+            "[mutator] FAIL (exit 3): {run_survived} {run_word} survived (killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
+        );
+    }
+}
+
+fn log_mutate_summary(acc: &MutateAccumulator) {
+    let run_killed = acc.executed_killed;
+    let run_survived = acc.executed_survived;
+    let total_killed: usize = acc.forms.iter().map(|f| f.killed).sum();
+    let total_survived: usize = acc.forms.iter().map(|f| f.survived).sum();
+    let total_uncovered: usize = acc.forms.iter().map(|f| f.uncovered).sum();
+    let carried_killed = total_killed.saturating_sub(run_killed);
+
+    if acc.baseline_failed {
+        eprintln!("[mutator] FAIL (exit 2): baseline tests failed before mutation. Fix failing tests first.");
+    } else if acc.survived {
+        log_survived_summary(run_killed, run_survived, total_killed, total_survived, total_uncovered);
+    } else if total_killed == 0 && total_uncovered > 0 {
+        eprintln!("[mutator] WARN (exit 0): 0 mutants executed ({total_uncovered} uncovered). Generate coverage or pass --no-coverage before treating as PASS.");
+    } else if run_killed > 0 && carried_killed > 0 {
+        eprintln!("[mutator] PASS (exit 0): all {total_killed} tested mutants killed (this run: killed={run_killed}; carried-forward: killed={carried_killed}; uncovered={total_uncovered}).");
+    } else if total_killed > 0 {
+        let word = mutant_word(total_killed);
+        eprintln!("[mutator] PASS (exit 0): all {total_killed} tested {word} killed (uncovered={total_uncovered}).");
+    } else {
+        eprintln!("[mutator] INFO (exit 0): 0 mutation sites executed.");
+    }
+}
+
 fn mutate_files<P: CliProvider + Sync>(
     options: &Options,
     root: &Path,
@@ -1215,139 +1417,30 @@ fn mutate_files<P: CliProvider + Sync>(
     let mut active_keys = HashSet::with_capacity(files.len());
 
     for path in files {
-        let cov = coverage_for(options, root, path, provider);
-        let (canonical_key, file_key, language, stamp, was_hit, eff_lines, result) = {
-            let lookup = lookup_file_cache_resolved(&session, &mut manifests, path, root, provider);
-            let history = lookup
-                .file_key
-                .as_deref()
-                .and_then(|key| history_index.get(key))
-                .unwrap_or(&empty_history);
-            let eff_lines = effective_lines(
-                options.lines.as_ref(),
-                lookup.file_key.as_deref(),
-                changed_lines,
-            );
-            let opts = MutateOptions {
-                covered_lines: cov.as_ref(),
-                ignore_coverage: options.no_coverage,
-                mutate_all: options.mutate_all,
-                lines: eff_lines.as_deref(),
-                test_command: options.test_command.as_deref(),
-                timeout_factor: options.timeout_factor,
-                mutation_warning: options.mutation_warning,
-                max_workers: options.max_workers,
-                xcode_scheme: options.xcode_scheme.as_deref(),
-                xcode_destination: options.xcode_destination.as_deref(),
-                no_metrics: options.no_metrics,
-            };
-            let result = mutate_file_cached_with_context(
-                path,
-                root,
-                &runner,
-                &opts,
-                &mut baselines,
-                history,
-                lookup.cached_sites,
-                &mut worker_ctx,
-                provider,
-            );
-            (
-                lookup.canonical_key,
-                lookup.file_key,
-                lookup.language,
-                lookup.stamp,
-                lookup.cached_sites.is_some(),
-                eff_lines,
-                result,
-            )
-        };
-        active_keys.insert(canonical_key.clone());
-        if session.enabled()
-            && !was_hit
-            && result.skipped.is_empty()
-            && !result.baseline_failed
-            && let (Some(st), Some(fk)) = (stamp, file_key)
-        {
-            misses.push((
-                canonical_key,
-                CachedSites {
-                    stamp: st,
-                    file_key: fk,
-                    language: language.to_string(),
-                    sites: result.sites.clone(),
-                },
-            ));
-        }
-        record_result(result, options.json, eff_lines.as_deref(), &mut acc);
+        mutate_single_file(
+            options,
+            root,
+            path,
+            changed_lines,
+            &session,
+            &mut manifests,
+            &runner,
+            &mut baselines,
+            &history_index,
+            &empty_history,
+            &mut worker_ctx,
+            provider,
+            &mut active_keys,
+            &mut misses,
+            &mut acc,
+        );
     }
 
     session.save_misses(misses, &active_keys);
     let mut seen_written = HashSet::with_capacity(acc.written.len());
     acc.written.retain(|path| seen_written.insert(path.clone()));
-
-    if options.json {
-        let report = MutateReport {
-            forms: &acc.forms,
-            sites: &acc.sites,
-            written: &acc.written,
-            skipped: &acc.skipped,
-            executed_killed: acc.executed_killed,
-            executed_survived: acc.executed_survived,
-            baseline_failed: acc.baseline_failed,
-            scoped: options.lines.is_some() || options.changed_lines,
-        };
-        write_stdout_bytes(format_mutate_json(&report).as_bytes());
-    } else if !acc.forms.is_empty() {
-        write_stdout_bytes(format_results(&acc.forms).as_bytes());
-    }
-    log_written_paths(&acc.written, &mut std::io::stderr());
-    let run_killed = acc.executed_killed;
-    let run_survived = acc.executed_survived;
-    let total_killed: usize = acc.forms.iter().map(|f| f.killed).sum();
-    let total_survived: usize = acc.forms.iter().map(|f| f.survived).sum();
-    let total_uncovered: usize = acc.forms.iter().map(|f| f.uncovered).sum();
-    let carried_survived = total_survived.saturating_sub(run_survived);
-    let carried_killed = total_killed.saturating_sub(run_killed);
-    let mutant_word = |n: usize| if n == 1 { "mutant" } else { "mutants" };
-
-    if acc.baseline_failed {
-        eprintln!(
-            "[mutator] FAIL (exit 2): baseline tests failed before mutation. Fix failing tests first."
-        );
-    } else if acc.survived {
-        let run_word = mutant_word(run_survived);
-        let cf_word = mutant_word(carried_survived);
-        if run_survived == 0 && carried_survived > 0 {
-            let rk_word = mutant_word(run_killed);
-            eprintln!(
-                "[mutator] FAIL (exit 3): this run killed {run_killed}/{run_killed} executed {rk_word} (0 survived); {carried_survived} carried-forward {cf_word} from prior .metrics/mutate snapshots caused exit 3 (total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered})."
-            );
-        } else if carried_survived > 0 {
-            eprintln!(
-                "[mutator] FAIL (exit 3): this run had {run_survived} {run_word} survive (this run: killed={run_killed}, survived={run_survived}; plus {carried_survived} carried-forward {cf_word}; total: killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
-            );
-        } else {
-            eprintln!(
-                "[mutator] FAIL (exit 3): {run_survived} {run_word} survived (killed={total_killed}, survived={total_survived}, uncovered={total_uncovered}). Review survived sites for missing test assertions or dead code."
-            );
-        }
-    } else if total_killed == 0 && total_uncovered > 0 {
-        eprintln!(
-            "[mutator] WARN (exit 0): 0 mutants executed ({total_uncovered} uncovered). Generate coverage or pass --no-coverage before treating as PASS."
-        );
-    } else if run_killed > 0 && carried_killed > 0 {
-        eprintln!(
-            "[mutator] PASS (exit 0): all {total_killed} tested mutants killed (this run: killed={run_killed}; carried-forward: killed={carried_killed}; uncovered={total_uncovered})."
-        );
-    } else if total_killed > 0 {
-        let word = mutant_word(total_killed);
-        eprintln!(
-            "[mutator] PASS (exit 0): all {total_killed} tested {word} killed (uncovered={total_uncovered})."
-        );
-    } else {
-        eprintln!("[mutator] INFO (exit 0): 0 mutation sites executed.");
-    }
+    emit_mutate_output(options, &acc);
+    log_mutate_summary(&acc);
     finish(acc.baseline_failed, acc.survived)
 }
 
@@ -1443,6 +1536,27 @@ mod tests {
             1
         );
         assert_eq!(
+            parse_args_with_help(&s(&["--timeout", "0"]), &help).exit_code,
+            1
+        );
+        assert_eq!(
+            parse_args_with_help(&s(&["--timeout", "nan"]), &help).exit_code,
+            1
+        );
+        assert_eq!(
+            parse_args_with_help(&s(&["--timeout", "inf"]), &help).exit_code,
+            1
+        );
+        let timeout_and_no_persist = parse_args_with_help(
+            &s(&["--timeout", "12.5", "--no-persistent-runner"]),
+            &help,
+        );
+        assert_eq!(timeout_and_no_persist.exit_code, 0);
+        assert_eq!(timeout_and_no_persist.timeout, Some(12.5));
+        assert!(timeout_and_no_persist.no_persistent_runner);
+        assert!(help.contains("--timeout <seconds>"));
+        assert!(help.contains("--no-persistent-runner"));
+        assert_eq!(
             parse_args_with_help(&s(&["--max-workers", "0"]), &help).exit_code,
             1
         );
@@ -1501,6 +1615,49 @@ mod tests {
                 .message
                 .starts_with("invalid literal for int() with base 10: 'e\u{301}'")
         );
+
+        let extra_opts = parse_args_with_help(
+            &s(&[
+                "-s", "src",
+                "--root", ".",
+                "--coverage-command", "pytest --cov",
+                "--test-command", "pytest",
+                "--xcode-scheme", "App",
+                "--xcode-destination", "macOS",
+                "--mutation-warning", "25",
+                "--reuse-coverage",
+                "--changed",
+                "--verbose",
+            ]),
+            &help,
+        );
+        assert_eq!(extra_opts.exit_code, 0);
+        assert_eq!(extra_opts.source_roots, vec!["src"]);
+        assert_eq!(extra_opts.coverage_command.as_deref(), Some("pytest --cov"));
+        assert_eq!(extra_opts.test_command.as_deref(), Some("pytest"));
+        assert_eq!(extra_opts.xcode_scheme.as_deref(), Some("App"));
+        assert_eq!(extra_opts.xcode_destination.as_deref(), Some("macOS"));
+        assert_eq!(extra_opts.mutation_warning, 25);
+        assert!(extra_opts.use_existing_coverage);
+        assert!(extra_opts.changed);
+        assert!(extra_opts.verbose);
+
+        assert_eq!(
+            parse_args_with_help(&s(&["--mutation-warning", "999999999999999999999"]), &help)
+                .mutation_warning,
+            i64::MAX
+        );
+        assert_eq!(
+            parse_mutation_warning("-999999999999999999999").unwrap(),
+            i64::MIN
+        );
+        assert_eq!(parse_args_with_help(&s(&["--mutation-warning", "bad"]), &help).exit_code, 1);
+        assert_eq!(parse_args_with_help(&s(&["--since-last-run"]), &help).exit_code, 0);
+        assert_eq!(
+            parse_args_with_help(&s(&["--no-coverage", "--coverage-command", "cov"]), &help).exit_code,
+            1
+        );
+        assert_eq!(parse_args_with_help(&s(&["--scan", "--mutate-all"]), &help).exit_code, 1);
     }
 
     #[test]

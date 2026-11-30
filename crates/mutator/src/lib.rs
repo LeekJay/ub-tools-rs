@@ -16,4 +16,5 @@ pub mod report;
 pub mod runner;
 pub mod sites;
 pub mod sources;
+pub(crate) mod vitest;
 pub mod workers;

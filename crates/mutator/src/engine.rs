@@ -2,13 +2,17 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::metrics::{load_history, source_key, write_results};
 use crate::model::{FormResult, History, RunResult, ScanFileData, Site};
 use crate::path_util::{resolve_path, to_posix};
 use crate::report::format_scan;
-use crate::runner::{Command, Runner, display_command};
-use crate::workers::{MutantRunConfig, WorkerContext, run_mutants, run_mutants_with_context};
+use crate::runner::{Command, PersistentRunnerMode, Runner, TestPlan, TestPlanRequest, TimeoutPolicy};
+use crate::workers::{
+    CheckpointSink, FileExecutionRequest, PlanExecutionOutcome, WorkerContext, execute_file_plan,
+};
 
 /// Cached baseline key `(command_identity, working_directory_string)`.
 pub type BaselineKey = (Vec<String>, String);
@@ -228,21 +232,33 @@ pub struct FormSummaryInput<'a> {
     pub lines: Option<&'a HashSet<usize>>,
 }
 
-pub fn build_forms<E: EngineProvider>(
-    input: &FormSummaryInput<'_>,
-    provider: &E,
-) -> Vec<FormResult> {
-    let spans = provider.form_spans(input.source, input.path, input.root);
-    let digests = provider.form_digests(input.source, input.path, input.root);
+/// How `build_forms` treats covered sites absent from `outcomes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnrecordedPolicy {
+    CountAsSurvived,
+    Omit,
+}
+
+struct FormParts<'a> {
+    file_key: &'a str,
+    sites: &'a [Site],
+    covered: &'a HashMap<String, bool>,
+    outcomes: &'a HashMap<String, String>,
+    spans: &'a FormSpanMap,
+    digests: &'a HashMap<(String, String), String>,
+    policy: UnrecordedPolicy,
+}
+
+fn build_forms_from_parts(parts: &FormParts<'_>) -> Vec<FormResult> {
     let mut grouped: HashMap<(String, String), Vec<&Site>> = HashMap::new();
-    for site in input.sites {
+    for site in parts.sites {
         grouped
             .entry((site.namespace.clone(), site.form_id.clone()))
             .or_default()
             .push(site);
     }
 
-    let mut ordered: Vec<(&(String, String), &FormSpan)> = spans.iter().collect();
+    let mut ordered: Vec<(&(String, String), &FormSpan)> = parts.spans.iter().collect();
     ordered.sort_by_key(|((_, _), (start, _, _, _))| *start);
 
     let mut forms = Vec::with_capacity(ordered.len());
@@ -253,7 +269,7 @@ pub fn build_forms<E: EngineProvider>(
         let mut survived = 0usize;
         let mut uncovered = 0usize;
         for site in owned {
-            if !input
+            if !parts
                 .covered
                 .get(&site.mutation_id)
                 .copied()
@@ -262,10 +278,10 @@ pub fn build_forms<E: EngineProvider>(
                 uncovered += 1;
                 continue;
             }
-            match input.outcomes.get(&site.mutation_id).map(String::as_str) {
+            match parts.outcomes.get(&site.mutation_id).map(String::as_str) {
                 Some("killed") => killed += 1,
                 Some("survived") => survived += 1,
-                _ if input.lines.is_none() => survived += 1,
+                _ if parts.policy == UnrecordedPolicy::CountAsSurvived => survived += 1,
                 _ => {}
             }
         }
@@ -274,10 +290,10 @@ pub fn build_forms<E: EngineProvider>(
             namespace: namespace.clone(),
             name: name.clone(),
             private: *private,
-            file: input.file_key.to_string(),
+            file: parts.file_key.to_string(),
             line: *start,
             end_line: *end,
-            digest: digests.get(key).cloned().unwrap_or_default(),
+            digest: parts.digests.get(key).cloned().unwrap_or_default(),
             killed,
             survived,
             uncovered,
@@ -285,6 +301,28 @@ pub fn build_forms<E: EngineProvider>(
         });
     }
     forms
+}
+
+pub fn build_forms<E: EngineProvider>(
+    input: &FormSummaryInput<'_>,
+    provider: &E,
+) -> Vec<FormResult> {
+    let spans = provider.form_spans(input.source, input.path, input.root);
+    let digests = provider.form_digests(input.source, input.path, input.root);
+    let policy = if input.lines.is_none() {
+        UnrecordedPolicy::CountAsSurvived
+    } else {
+        UnrecordedPolicy::Omit
+    };
+    build_forms_from_parts(&FormParts {
+        file_key: input.file_key,
+        sites: input.sites,
+        covered: input.covered,
+        outcomes: input.outcomes,
+        spans: &spans,
+        digests: &digests,
+        policy,
+    })
 }
 
 fn decode_utf8_file(path: &Path) -> Option<(Vec<u8>, String)> {
@@ -317,48 +355,8 @@ fn warn_many(file_key: &str, selected: &[Site], mutation_warning: i64) {
     }
 }
 
-fn command_key(command: &Command) -> Vec<String> {
-    match command {
-        Command::Shell(s) => vec!["sh".to_string(), s.clone()],
-        Command::Argv(args) => {
-            let mut key = Vec::with_capacity(args.len() + 1);
-            key.push("argv".to_string());
-            key.extend(args.iter().cloned());
-            key
-        }
-    }
-}
-
-fn last_lines(output: &str, count: usize) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    let start = lines.len().saturating_sub(count);
-    lines[start..].join("\n")
-}
-
-fn remember_baseline<R: Runner>(
-    baselines: &mut BaselineCache,
-    cache_key: BaselineKey,
-    runner: &R,
-    command: &Command,
-    cwd: &Path,
-) {
-    if baselines.contains_key(&cache_key) {
-        return;
-    }
-    let baseline = runner.run(command, cwd, None);
-    if baseline.code != 0 {
-        let tail = last_lines(&baseline.output, 20);
-        baselines.insert(cache_key, (false, baseline.seconds, tail));
-    } else {
-        baselines.insert(cache_key, (true, baseline.seconds, String::new()));
-    }
-}
-
-fn baseline_failure(file_key: &str, command: &Command, tail: &str) -> RunResult {
-    let mut message = format!(
-        "Baseline failed for {file_key}: {}",
-        display_command(command)
-    );
+fn baseline_failure(file_key: &str, command_display: &str, tail: &str) -> RunResult {
+    let mut message = format!("Baseline failed for {file_key}: {command_display}");
     if !tail.is_empty() {
         message.push('\n');
         message.push_str(tail);
@@ -402,11 +400,132 @@ pub struct MutateOptions<'a> {
     pub lines: Option<&'a HashSet<usize>>,
     pub test_command: Option<&'a str>,
     pub timeout_factor: f64,
+    pub timeout_cap: Option<f64>,
+    pub persistent_mode: PersistentRunnerMode,
     pub mutation_warning: i64,
     pub max_workers: Option<usize>,
     pub xcode_scheme: Option<&'a str>,
     pub xcode_destination: Option<&'a str>,
     pub no_metrics: bool,
+}
+
+struct CheckpointState {
+    outcomes: HashMap<String, String>,
+    dirty_count: usize,
+    last_flush: Instant,
+}
+
+struct EdnCheckpointer<'a> {
+    root: &'a Path,
+    file_key: &'a str,
+    sites: &'a [Site],
+    covered: &'a HashMap<String, bool>,
+    spans: &'a FormSpanMap,
+    digests: &'a HashMap<(String, String), String>,
+    state: Mutex<CheckpointState>,
+    flush_lock: Mutex<()>,
+}
+
+impl<'a> EdnCheckpointer<'a> {
+    fn new(
+        root: &'a Path,
+        file_key: &'a str,
+        sites: &'a [Site],
+        covered: &'a HashMap<String, bool>,
+        spans: &'a FormSpanMap,
+        digests: &'a HashMap<(String, String), String>,
+        initial_outcomes: &HashMap<String, String>,
+    ) -> Self {
+        Self {
+            root,
+            file_key,
+            sites,
+            covered,
+            spans,
+            digests,
+            state: Mutex::new(CheckpointState {
+                outcomes: initial_outcomes.clone(),
+                dirty_count: 0,
+                last_flush: Instant::now(),
+            }),
+            flush_lock: Mutex::new(()),
+        }
+    }
+
+    fn flush_monotonic(&self) {
+        let Ok(_flush_guard) = self.flush_lock.try_lock() else {
+            return;
+        };
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.dirty_count == 0 {
+                return;
+            }
+            guard.dirty_count = 0;
+            guard.last_flush = Instant::now();
+            guard.outcomes.clone()
+        };
+        let forms = build_forms_from_parts(&FormParts {
+            file_key: self.file_key,
+            sites: self.sites,
+            covered: self.covered,
+            outcomes: &snapshot,
+            spans: self.spans,
+            digests: self.digests,
+            policy: UnrecordedPolicy::Omit,
+        });
+        let _ = write_results(self.root, self.file_key, &forms, &snapshot);
+    }
+}
+
+impl CheckpointSink for EdnCheckpointer<'_> {
+    fn record_outcome(&self, mutation_id: &str, status: &str) {
+        let should_flush = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .outcomes
+                .insert(mutation_id.to_string(), status.to_string());
+            guard.dirty_count += 1;
+            let elapsed = guard.last_flush.elapsed();
+            (guard.dirty_count >= 10 && elapsed >= Duration::from_secs(2))
+                || (guard.dirty_count >= 1 && elapsed >= Duration::from_secs(10))
+        };
+        if should_flush {
+            self.flush_monotonic();
+        }
+    }
+}
+
+fn resolve_test_plan<E: EngineProvider>(
+    provider: &E,
+    root: &Path,
+    source: &Path,
+    language: &str,
+    opts: &MutateOptions<'_>,
+    importers: &HashSet<String>,
+    allows_persistent: bool,
+) -> TestPlan {
+    let req = TestPlanRequest {
+        root,
+        source,
+        language,
+        override_cmd: opts.test_command,
+        importers,
+        persistent_mode: opts.persistent_mode,
+        allows_persistent,
+    };
+    if let Some(plan) = crate::vitest::plan(&req, provider) {
+        return plan;
+    }
+    let (command, cwd) = provider.test_plan(
+        root,
+        source,
+        language,
+        opts.test_command,
+        opts.xcode_scheme,
+        opts.xcode_destination,
+    );
+    TestPlan::subprocess(command, cwd)
 }
 
 /// Options for scanning mutation sites in a single file.
@@ -506,6 +625,199 @@ pub fn mutate_file_with<R: Runner + Sync, E: EngineProvider>(
     )
 }
 
+struct MutableSource {
+    root: PathBuf,
+    path: PathBuf,
+    file_key: String,
+    language: &'static str,
+    original: Vec<u8>,
+    source: String,
+}
+
+fn load_mutable_source<E: EngineProvider>(
+    path: &Path,
+    root: &Path,
+    provider: &E,
+) -> Result<MutableSource, Box<RunResult>> {
+    let root = resolve_path(root);
+    let path = resolve_path(path);
+    let Ok(file_key) = source_key(&path, &root) else {
+        return Err(Box::new(RunResult {
+            path: to_posix(&path),
+            skipped: "outside project root".to_string(),
+            ..Default::default()
+        }));
+    };
+    let Some(language) = provider.language_of(&path) else {
+        return Err(Box::new(RunResult {
+            path: file_key,
+            skipped: "unsupported file".to_string(),
+            ..Default::default()
+        }));
+    };
+    let Some((original, source)) = decode_utf8_file(&path) else {
+        return Err(Box::new(RunResult {
+            path: file_key,
+            skipped: "file is not UTF-8".to_string(),
+            ..Default::default()
+        }));
+    };
+    Ok(MutableSource {
+        root,
+        path,
+        file_key,
+        language,
+        original,
+        source,
+    })
+}
+
+struct SelectedExecutionContext<'a> {
+    loaded: &'a MutableSource,
+    found: &'a [Site],
+    covered: &'a HashMap<String, bool>,
+    spans: &'a FormSpanMap,
+    digests: &'a HashMap<(String, String), String>,
+    selected: &'a [Site],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
+    exec: &SelectedExecutionContext<'_>,
+    runner: &R,
+    opts: &MutateOptions<'_>,
+    baselines: &mut BaselineCache,
+    worker_ctx: Option<&mut WorkerContext>,
+    provider: &E,
+    outcomes: &mut HashMap<String, String>,
+) -> Result<(), Box<RunResult>> {
+    if exec.selected.is_empty() {
+        return Ok(());
+    }
+    let mut owned_ctx;
+    let ctx_ref = match worker_ctx {
+        Some(ctx) => ctx,
+        None => {
+            owned_ctx = WorkerContext::new();
+            &mut owned_ctx
+        }
+    };
+    let importers = ctx_ref.importers_of(&exec.loaded.root, &exec.loaded.file_key);
+    let plan = resolve_test_plan(
+        provider,
+        &exec.loaded.root,
+        &exec.loaded.path,
+        exec.loaded.language,
+        opts,
+        &importers,
+        runner.allows_persistent_sessions(),
+    );
+    let checkpointer = (!opts.no_metrics && exec.selected.len() > 1).then(|| {
+        EdnCheckpointer::new(
+            &exec.loaded.root,
+            &exec.loaded.file_key,
+            exec.found,
+            exec.covered,
+            exec.spans,
+            exec.digests,
+            outcomes,
+        )
+    });
+    let exec_req = FileExecutionRequest {
+        root: &exec.loaded.root,
+        source: &exec.loaded.path,
+        file_key: &exec.loaded.file_key,
+        original: &exec.loaded.original,
+        selected: exec.selected,
+        plan: &plan,
+        importers: &importers,
+        timeout_policy: TimeoutPolicy {
+            factor: opts.timeout_factor,
+            max_seconds: opts.timeout_cap,
+        },
+        max_workers: opts.max_workers,
+        checkpoint: checkpointer.as_ref().map(|c| c as &dyn CheckpointSink),
+    };
+    match execute_file_plan(&exec_req, runner, baselines, ctx_ref) {
+        PlanExecutionOutcome::Completed {
+            outcomes: executed_outcomes,
+        } => {
+            outcomes.extend(executed_outcomes);
+            Ok(())
+        }
+        PlanExecutionOutcome::BaselineFailed {
+            command_display,
+            output_tail,
+        } => Err(Box::new(baseline_failure(
+            &exec.loaded.file_key,
+            &command_display,
+            &output_tail,
+        ))),
+        PlanExecutionOutcome::OverlayError(err) => Err(Box::new(RunResult {
+            path: exec.loaded.file_key.clone(),
+            baseline_failed: true,
+            baseline_message: format!("Worker overlay error: {err}"),
+            ..Default::default()
+        })),
+    }
+}
+
+fn count_executed_outcomes(selected: &[Site], outcomes: &HashMap<String, String>) -> (usize, usize) {
+    let mut killed = 0usize;
+    let mut survived = 0usize;
+    for site in selected {
+        match outcomes.get(&site.mutation_id).map(String::as_str) {
+            Some("killed") => killed += 1,
+            Some("survived") => survived += 1,
+            _ => {}
+        }
+    }
+    (killed, survived)
+}
+
+fn persist_file_metrics(
+    no_metrics: bool,
+    root: &Path,
+    file_key: &str,
+    forms: &[FormResult],
+    outcomes: &HashMap<String, String>,
+) -> Result<Vec<String>, Box<RunResult>> {
+    if no_metrics {
+        return Ok(Vec::new());
+    }
+    match write_results(root, file_key, forms, outcomes) {
+        Ok(paths) => Ok(paths.into_iter().map(|p| to_posix(&p)).collect()),
+        Err(err) => Err(Box::new(RunResult {
+            path: file_key.to_string(),
+            baseline_failed: true,
+            baseline_message: format!("Failed to write metrics: {err}"),
+            ..Default::default()
+        })),
+    }
+}
+
+fn resolve_found_sites<E: EngineProvider>(
+    loaded: &MutableSource,
+    cached_sites: Option<&[Site]>,
+    provider: &E,
+) -> Vec<Site> {
+    match cached_sites {
+        Some(sites) => sites.to_vec(),
+        None => provider.sites_in_file(&loaded.source, &loaded.path, &loaded.root, &loaded.file_key),
+    }
+}
+
+fn resolve_file_history<'a>(
+    loaded: &MutableSource,
+    preloaded_history: Option<&'a History>,
+    owned_slot: &'a mut Option<History>,
+) -> &'a History {
+    match preloaded_history {
+        Some(h) => h,
+        None => owned_slot.insert(load_history(&loaded.root, &loaded.file_key)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
     path: &Path,
@@ -518,155 +830,66 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
     worker_ctx: Option<&mut WorkerContext>,
     provider: &E,
 ) -> RunResult {
-    let root = resolve_path(root);
-    let path = resolve_path(path);
-    let Ok(file_key) = source_key(&path, &root) else {
-        return RunResult {
-            path: to_posix(&path),
-            skipped: "outside project root".to_string(),
-            ..Default::default()
-        };
-    };
-    let Some(language) = provider.language_of(&path) else {
-        return RunResult {
-            path: file_key,
-            skipped: "unsupported file".to_string(),
-            ..Default::default()
-        };
-    };
-    let Some((original, source)) = decode_utf8_file(&path) else {
-        return RunResult {
-            path: file_key,
-            skipped: "file is not UTF-8".to_string(),
-            ..Default::default()
-        };
+    let loaded = match load_mutable_source(path, root, provider) {
+        Ok(src) => src,
+        Err(early) => return *early,
     };
 
-    let found = match cached_sites {
-        Some(sites) => sites.to_vec(),
-        None => provider.sites_in_file(&source, &path, &root, &file_key),
-    };
+    let found = resolve_found_sites(&loaded, cached_sites, provider);
     let covered = coverage_map(&found, opts.covered_lines, opts.ignore_coverage);
-    warn_uncovered(&file_key, &found, opts.covered_lines, opts.ignore_coverage);
+    warn_uncovered(&loaded.file_key, &found, opts.covered_lines, opts.ignore_coverage);
 
-    let owned_history;
-    let history = match preloaded_history {
-        Some(h) => h,
-        None => {
-            owned_history = load_history(&root, &file_key);
-            &owned_history
-        }
-    };
-    let digests = provider.form_digests(&source, &path, &root);
-    let selected = select_sites(
-        &found,
-        &covered,
-        history,
-        &digests,
-        opts.mutate_all,
-        opts.lines,
-    );
+    let mut owned_history = None;
+    let history = resolve_file_history(&loaded, preloaded_history, &mut owned_history);
+    let digests = provider.form_digests(&loaded.source, &loaded.path, &loaded.root);
+    let spans = provider.form_spans(&loaded.source, &loaded.path, &loaded.root);
+    let selected = select_sites(&found, &covered, history, &digests, opts.mutate_all, opts.lines);
     let mut outcomes = carry_forward(&found, &covered, history, &digests);
-    warn_many(&file_key, &selected, opts.mutation_warning);
+    warn_many(&loaded.file_key, &selected, opts.mutation_warning);
 
-    if !selected.is_empty() {
-        let (command, cwd) = provider.test_plan(
-            &root,
-            &path,
-            language,
-            opts.test_command,
-            opts.xcode_scheme,
-            opts.xcode_destination,
-        );
-        let cache_key = (command_key(&command), cwd.to_string_lossy().into_owned());
-        remember_baseline(baselines, cache_key.clone(), runner, &command, &cwd);
-        let (ok, seconds, tail) =
-            baselines
-                .get(&cache_key)
-                .cloned()
-                .unwrap_or((false, 0.0, String::new()));
-        if !ok {
-            return baseline_failure(&file_key, &command, &tail);
-        }
-        let timeout = 2.0_f64.max(seconds * opts.timeout_factor);
-        let run_cfg = MutantRunConfig {
-            root: &root,
-            original: &original,
-            command: &command,
-            cwd: &cwd,
-            timeout,
-            file_key: &file_key,
-        };
-        let run_result = match worker_ctx {
-            Some(ctx) => run_mutants_with_context(
-                &path,
-                &selected,
-                opts.max_workers,
-                runner,
-                &run_cfg,
-                &mut outcomes,
-                ctx,
-                Some(seconds),
-            ),
-            None => run_mutants(
-                &path,
-                &selected,
-                opts.max_workers,
-                runner,
-                &run_cfg,
-                &mut outcomes,
-            ),
-        };
-        if let Err(err) = run_result {
-            return RunResult {
-                path: file_key,
-                baseline_failed: true,
-                baseline_message: format!("Worker overlay error: {err}"),
-                ..Default::default()
-            };
-        }
+    let exec_ctx = SelectedExecutionContext {
+        loaded: &loaded,
+        found: &found,
+        covered: &covered,
+        spans: &spans,
+        digests: &digests,
+        selected: &selected,
+    };
+    if let Err(early) = execute_selected_sites(
+        &exec_ctx,
+        runner,
+        opts,
+        baselines,
+        worker_ctx,
+        provider,
+        &mut outcomes,
+    ) {
+        return *early;
     }
 
-    let mut executed_killed = 0usize;
-    let mut executed_survived = 0usize;
-    for site in &selected {
-        match outcomes.get(&site.mutation_id).map(String::as_str) {
-            Some("killed") => executed_killed += 1,
-            Some("survived") => executed_survived += 1,
-            _ => {}
-        }
-    }
-
-    let summary_input = FormSummaryInput {
-        source: &source,
-        path: &path,
-        root: &root,
-        file_key: &file_key,
+    let (executed_killed, executed_survived) = count_executed_outcomes(&selected, &outcomes);
+    let policy = if opts.lines.is_none() {
+        UnrecordedPolicy::CountAsSurvived
+    } else {
+        UnrecordedPolicy::Omit
+    };
+    let forms = build_forms_from_parts(&FormParts {
+        file_key: &loaded.file_key,
         sites: &found,
         covered: &covered,
         outcomes: &outcomes,
-        lines: opts.lines,
+        spans: &spans,
+        digests: &digests,
+        policy,
+    });
+    let written = match persist_file_metrics(opts.no_metrics, &loaded.root, &loaded.file_key, &forms, &outcomes) {
+        Ok(paths) => paths,
+        Err(early) => return *early,
     };
-    let forms = build_forms(&summary_input, provider);
-    let written = if opts.no_metrics {
-        Vec::new()
-    } else {
-        match write_results(&root, &file_key, &forms, &outcomes) {
-            Ok(paths) => paths.into_iter().map(|p| to_posix(&p)).collect(),
-            Err(err) => {
-                return RunResult {
-                    path: file_key,
-                    baseline_failed: true,
-                    baseline_message: format!("Failed to write metrics: {err}"),
-                    ..Default::default()
-                };
-            }
-        }
-    };
-    restore_if_dirty(&path, &original);
+    restore_if_dirty(&loaded.path, &loaded.original);
 
     RunResult {
-        path: file_key,
+        path: loaded.file_key,
         forms,
         written,
         statuses: statuses(&found, &covered, &outcomes),
@@ -1236,6 +1459,8 @@ mod tests {
             lines: None,
             test_command: None,
             timeout_factor: 10.0,
+            timeout_cap: None,
+            persistent_mode: PersistentRunnerMode::Auto,
             mutation_warning: 50,
             max_workers: Some(1),
             xcode_scheme: None,
@@ -1455,6 +1680,78 @@ mod tests {
         assert!(no_sites.changed.is_empty());
         assert_eq!(prov.digest_calls.get(), 2);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_checkpoint_persists_kills_without_marking_unexecuted_survived() {
+        let root =
+            std::env::temp_dir().join(format!("mutator_ckpt_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file_key = "src/demo.py";
+        let sites = vec![
+            Site {
+                file: file_key.into(),
+                namespace: "demo".into(),
+                form_id: "defn/f".into(),
+                name: "f".into(),
+                line: 2,
+                start: 10,
+                end: 11,
+                original: "+".into(),
+                mutant: "-".into(),
+                category: "arithmetic".into(),
+                mutation_id: "[\"src/demo.py\",\"demo\",\"defn/f\",2,10,\"+\",\"-\"]".into(),
+                anchor_line: 2,
+            },
+            Site {
+                file: file_key.into(),
+                namespace: "demo".into(),
+                form_id: "defn/f".into(),
+                name: "f".into(),
+                line: 3,
+                start: 20,
+                end: 21,
+                original: ">".into(),
+                mutant: ">=".into(),
+                category: "comparison".into(),
+                mutation_id: "[\"src/demo.py\",\"demo\",\"defn/f\",3,20,\">\",\">=\"]".into(),
+                anchor_line: 3,
+            },
+        ];
+        let covered = HashMap::from([
+            (sites[0].mutation_id.clone(), true),
+            (sites[1].mutation_id.clone(), true),
+        ]);
+        let spans =
+            HashMap::from([(("demo".into(), "defn/f".into()), (1, 4, "f".into(), false))]);
+        let digests = HashMap::from([(("demo".into(), "defn/f".into()), "digest_v1".into())]);
+        let ckpt = EdnCheckpointer::new(
+            &root,
+            file_key,
+            &sites,
+            &covered,
+            &spans,
+            &digests,
+            &HashMap::new(),
+        );
+        ckpt.record_outcome(&sites[0].mutation_id, "killed");
+        ckpt.flush_monotonic();
+
+        let history = load_history(&root, file_key);
+        assert_eq!(
+            history.outcomes.get(&sites[0].mutation_id).map(String::as_str),
+            Some("killed")
+        );
+        assert!(!history.outcomes.contains_key(&sites[1].mutation_id));
+        let snap = std::fs::read_to_string(root.join(".metrics/mutate/demo.edn")).unwrap();
+        assert!(snap.contains(":killed 1"), "expected :killed 1 in {snap}");
+        assert!(snap.contains(":survived 0"), "must not fabricate :survived for unexecuted site: {snap}");
+
+        // Next --since-last-run skips the checkpointed killed site and selects only site[1].
+        let remaining = select_sites(&sites, &covered, &history, &digests, false, None);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].mutation_id, sites[1].mutation_id);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

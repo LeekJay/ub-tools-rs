@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 use regex::Regex;
 
+use crate::engine::{BaselineCache, BaselineKey};
 use crate::model::Site;
 use crate::path_util::{relative_posix, resolve_path, to_posix};
-use crate::runner::{Command, Runner};
+use crate::runner::{Command, Runner, TestPlan, TimeoutPolicy, display_command};
+use crate::vitest::{FilterSource, SpawnOutcome, VitestConfig, VitestRunOutcome, VitestWorker};
 
 /// Directories excluded from worker symlink overlays.
 pub const SKIP_LINK: &[&str] = &[
@@ -74,7 +76,9 @@ const LOCKFILES: &[&str] = &[
     "poetry.lock",
 ];
 
-const JS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const JS_EXTENSIONS: &[&str] = &[
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue",
+];
 
 static SPECIFIER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:from|import|require)\s*\(?\s*['"](\.[^'"]*)['"]"#).expect("valid regex")
@@ -311,8 +315,9 @@ fn delete_once(path: &Path) -> std::io::Result<()> {
 
 fn read_configs(root: &Path, relative: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
     let mut configs = Vec::new();
-    for &name in CONFIGS {
-        if LOCKFILES.contains(&name) || name == relative {
+    let mut seen = HashSet::new();
+    for &name in CONFIGS.iter().chain(crate::vitest::CONFIG_FILES.iter()) {
+        if LOCKFILES.contains(&name) || name == relative || !seen.insert(name) {
             continue;
         }
         let source = root.join(name);
@@ -322,6 +327,59 @@ fn read_configs(root: &Path, relative: &str) -> std::io::Result<Vec<(String, Vec
         configs.push((name.to_string(), std::fs::read(&source)?));
     }
     Ok(configs)
+}
+
+fn resolve_extra_config_rel(
+    root_resolved: &Path,
+    cwd: &Path,
+    relative: &str,
+    cfg_path: &str,
+) -> Option<(String, PathBuf)> {
+    let resolved_cwd = resolve_path(cwd);
+    let candidate = Path::new(cfg_path);
+    let abs = if candidate.is_absolute() {
+        resolve_path(candidate)
+    } else {
+        resolve_path(&resolved_cwd.join(candidate))
+    };
+    if !abs.is_file() {
+        return None;
+    }
+    let rel = relative_posix(&abs, root_resolved)?;
+    (rel != relative).then_some((rel, abs))
+}
+
+fn read_nested_configs(
+    root_resolved: &Path,
+    relative: &str,
+    cwd: &Path,
+    extra_config: Option<&str>,
+) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mut nested = Vec::new();
+    let mut seen = HashSet::new();
+    let resolved_cwd = resolve_path(cwd);
+    if resolved_cwd != *root_resolved
+        && let Some(cwd_rel) = relative_posix(&resolved_cwd, root_resolved)
+    {
+        for &name in ["package.json", "tsconfig.json"]
+            .iter()
+            .chain(crate::vitest::CONFIG_FILES.iter())
+        {
+            let rel = format!("{cwd_rel}/{name}");
+            let src = root_resolved.join(&rel);
+            if rel != relative && src.is_file() && seen.insert(rel.clone()) {
+                nested.push((rel, std::fs::read(&src)?));
+            }
+        }
+    }
+    if let Some((rel, abs)) = extra_config
+        .and_then(|p| resolve_extra_config_rel(root_resolved, cwd, relative, p))
+        && rel.contains('/')
+        && seen.insert(rel.clone())
+    {
+        nested.push((rel, std::fs::read(&abs)?));
+    }
+    Ok(nested)
 }
 
 fn write_configs(worker: &Path, configs: &[(String, Vec<u8>)]) -> std::io::Result<()> {
@@ -602,16 +660,25 @@ impl ImportGraph {
     }
 }
 
-/// Per-run worker state caching the repository's `ImportGraph` across mutated files.
+/// Per-run worker state caching the repository's `ImportGraph` and persistent runner fallback state.
 #[derive(Debug, Default)]
 pub struct WorkerContext {
     cached: Option<(PathBuf, ImportGraph)>,
+    disabled_persistent_cwds: HashSet<PathBuf>,
 }
 
 impl WorkerContext {
     /// Create an empty worker context.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_persistent_disabled(&self, cwd: &Path) -> bool {
+        self.disabled_persistent_cwds.contains(&resolve_path(cwd))
+    }
+
+    pub(crate) fn disable_persistent(&mut self, cwd: PathBuf) {
+        self.disabled_persistent_cwds.insert(resolve_path(&cwd));
     }
 
     /// Look up transitive JS/TS importers for `relative` under `root`, caching the graph per root.
@@ -721,6 +788,68 @@ fn overlay(worker: &Path, root: &Path, relative: &str, original: &[u8]) -> std::
     std::fs::write(destination, original)
 }
 
+struct WorkerOverlaySpec<'a> {
+    base: &'a Path,
+    root_resolved: &'a Path,
+    relative: &'a str,
+    original: &'a [u8],
+    count: usize,
+    importers: &'a HashSet<String>,
+    cwd: &'a Path,
+    extra_config: Option<&'a str>,
+}
+
+fn write_single_worker(
+    worker: PathBuf,
+    spec: &WorkerOverlaySpec<'_>,
+    first: &str,
+    configs: &[(String, Vec<u8>)],
+    importer_bytes: &[(&str, Vec<u8>)],
+    nested_configs: &[(String, Vec<u8>)],
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(&worker)?;
+    write_configs(&worker, configs)?;
+    let mut top_skip = HashSet::new();
+    top_skip.insert(first);
+    link_children(&worker, spec.root_resolved, &top_skip)?;
+    overlay(&worker, spec.root_resolved, spec.relative, spec.original)?;
+    for (importer, bytes) in importer_bytes {
+        write_importer(&worker, importer, bytes, spec.root_resolved)?;
+    }
+    for (nested_rel, bytes) in nested_configs {
+        write_importer(&worker, nested_rel, bytes, spec.root_resolved)?;
+    }
+    Ok(worker)
+}
+
+fn create_workers_with_extras(spec: &WorkerOverlaySpec<'_>) -> std::io::Result<Vec<PathBuf>> {
+    let first = spec.relative.split('/').next().unwrap_or(spec.relative);
+    let mut configs = read_configs(spec.root_resolved, spec.relative)?;
+    let nested_configs = read_nested_configs(spec.root_resolved, spec.relative, spec.cwd, spec.extra_config)?;
+    if let Some((rel, abs)) = spec
+        .extra_config
+        .and_then(|p| resolve_extra_config_rel(spec.root_resolved, spec.cwd, spec.relative, p))
+        && !rel.contains('/')
+        && !configs.iter().any(|(name, _)| name == &rel)
+    {
+        configs.push((rel, std::fs::read(&abs)?));
+    }
+    let mut sorted_importers: Vec<&str> = spec.importers.iter().map(String::as_str).collect();
+    sorted_importers.sort_unstable();
+    let importer_bytes: Vec<(&str, Vec<u8>)> = sorted_importers
+        .par_iter()
+        .map(|&rel| std::fs::read(spec.root_resolved.join(rel)).map(|bytes| (rel, bytes)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+
+    (0..spec.count)
+        .into_par_iter()
+        .map(|index| {
+            let worker = spec.base.join(format!("worker-{index}"));
+            write_single_worker(worker, spec, first, &configs, &importer_bytes, &nested_configs)
+        })
+        .collect()
+}
+
 fn create_workers_with_importers(
     base: &Path,
     root_resolved: &Path,
@@ -729,31 +858,16 @@ fn create_workers_with_importers(
     count: usize,
     importers: &HashSet<String>,
 ) -> std::io::Result<Vec<PathBuf>> {
-    let first = relative.split('/').next().unwrap_or(relative);
-    let configs = read_configs(root_resolved, relative)?;
-    let mut sorted_importers: Vec<&str> = importers.iter().map(String::as_str).collect();
-    sorted_importers.sort_unstable();
-    let importer_bytes: Vec<(&str, Vec<u8>)> = sorted_importers
-        .par_iter()
-        .map(|&rel| std::fs::read(root_resolved.join(rel)).map(|bytes| (rel, bytes)))
-        .collect::<std::io::Result<Vec<_>>>()?;
-
-    (0..count)
-        .into_par_iter()
-        .map(|index| {
-            let worker = base.join(format!("worker-{index}"));
-            std::fs::create_dir_all(&worker)?;
-            write_configs(&worker, &configs)?;
-            let mut top_skip = HashSet::new();
-            top_skip.insert(first);
-            link_children(&worker, root_resolved, &top_skip)?;
-            overlay(&worker, root_resolved, relative, original)?;
-            for (importer, bytes) in &importer_bytes {
-                write_importer(&worker, importer, bytes, root_resolved)?;
-            }
-            Ok(worker)
-        })
-        .collect()
+    create_workers_with_extras(&WorkerOverlaySpec {
+        base,
+        root_resolved,
+        relative,
+        original,
+        count,
+        importers,
+        cwd: root_resolved,
+        extra_config: None,
+    })
 }
 
 /// Create `count` parallel worker overlay directories under `base`.
@@ -806,6 +920,82 @@ struct SiteRunOutcome {
     seconds: f64,
 }
 
+/// Incremental persistence hook invoked by workers after each completed site.
+pub trait CheckpointSink: Sync {
+    fn record_outcome(&self, mutation_id: &str, status: &str);
+}
+
+pub(crate) struct FileExecutionRequest<'a> {
+    pub root: &'a Path,
+    pub source: &'a Path,
+    pub file_key: &'a str,
+    pub original: &'a [u8],
+    pub selected: &'a [Site],
+    pub plan: &'a TestPlan,
+    pub importers: &'a HashSet<String>,
+    pub timeout_policy: TimeoutPolicy,
+    pub max_workers: Option<usize>,
+    pub checkpoint: Option<&'a dyn CheckpointSink>,
+}
+
+#[derive(Debug)]
+pub(crate) enum PlanExecutionOutcome {
+    Completed { outcomes: HashMap<String, String> },
+    BaselineFailed {
+        command_display: String,
+        output_tail: String,
+    },
+    OverlayError(std::io::Error),
+}
+
+fn prepare_site_mutation(
+    directory: &Path,
+    site: &Site,
+    relative: &str,
+    file_key: &str,
+    original: &[u8],
+) -> Option<PathBuf> {
+    let slice_ok = original
+        .get(site.start..site.end)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        == Some(site.original.as_str());
+    if !slice_ok {
+        eprintln!(
+            "Skipped {}:{line} {desc}; source bytes moved",
+            file_key,
+            line = site.line,
+            desc = site.description()
+        );
+        return None;
+    }
+    let destination = directory.join(relative);
+    let mutated = apply_site_bytes(original, site.start, site.end, &site.mutant).ok()?;
+    std::fs::write(&destination, &mutated).ok()?;
+    Some(destination)
+}
+
+fn outcome_from_command(seconds: f64, timed_out: bool, code: i32) -> SiteRunOutcome {
+    if timed_out {
+        SiteRunOutcome {
+            status: "killed".to_string(),
+            label: "TIMEOUT",
+            seconds,
+        }
+    } else if code != 0 {
+        SiteRunOutcome {
+            status: "killed".to_string(),
+            label: "KILLED",
+            seconds,
+        }
+    } else {
+        SiteRunOutcome {
+            status: "survived".to_string(),
+            label: "SURVIVED",
+            seconds,
+        }
+    }
+}
+
 fn execute_site_impl<R: Runner>(
     directory: &Path,
     site: &Site,
@@ -815,64 +1005,21 @@ fn execute_site_impl<R: Runner>(
     work_dir: &Path,
     restore_after: bool,
 ) -> SiteRunOutcome {
-    let slice_ok = cfg
-        .original
-        .get(site.start..site.end)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        == Some(site.original.as_str());
-    if !slice_ok {
-        eprintln!(
-            "Skipped {}:{line} {desc}; source bytes moved",
-            cfg.file_key,
-            line = site.line,
-            desc = site.description()
-        );
-        return SiteRunOutcome {
-            status: "survived".to_string(),
-            label: "SKIPPED",
-            seconds: 0.0,
-        };
-    }
-
-    let destination = directory.join(relative);
-    let Ok(mutated) = apply_site_bytes(cfg.original, site.start, site.end, &site.mutant) else {
+    let Some(destination) =
+        prepare_site_mutation(directory, site, relative, cfg.file_key, cfg.original)
+    else {
         return SiteRunOutcome {
             status: "survived".to_string(),
             label: "SKIPPED",
             seconds: 0.0,
         };
     };
-    if std::fs::write(&destination, &mutated).is_err() {
-        return SiteRunOutcome {
-            status: "survived".to_string(),
-            label: "SKIPPED",
-            seconds: 0.0,
-        };
-    }
     let _guard = restore_after.then(|| RestoreGuard {
         destination: &destination,
         original: cfg.original,
     });
     let result = runner.run(cfg.command, work_dir, Some(cfg.timeout));
-    if result.timed_out {
-        SiteRunOutcome {
-            status: "killed".to_string(),
-            label: "TIMEOUT",
-            seconds: result.seconds,
-        }
-    } else if result.code != 0 {
-        SiteRunOutcome {
-            status: "killed".to_string(),
-            label: "KILLED",
-            seconds: result.seconds,
-        }
-    } else {
-        SiteRunOutcome {
-            status: "survived".to_string(),
-            label: "SURVIVED",
-            seconds: result.seconds,
-        }
-    }
+    outcome_from_command(result.seconds, result.timed_out, result.code)
 }
 
 pub fn execute_site<R: Runner>(
@@ -906,17 +1053,114 @@ impl Drop for RunDirCleanup<'_> {
     }
 }
 
-/// Mutate `sites` in parallel overlays of `root`, reusing `ctx`'s cached import graph across files.
+struct ProgressTracker<'a> {
+    file_key: &'a str,
+    total: usize,
+    started: Instant,
+    completed: AtomicUsize,
+    killed: AtomicUsize,
+    survived: AtomicUsize,
+    timeout: AtomicUsize,
+    results: Mutex<Vec<(String, String)>>,
+    checkpoint: Option<&'a dyn CheckpointSink>,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(
+        file_key: &'a str,
+        total: usize,
+        count: usize,
+        baseline_seconds: Option<f64>,
+        mode_tag: Option<&str>,
+        checkpoint: Option<&'a dyn CheckpointSink>,
+    ) -> Self {
+        let site_word = if total == 1 { "site" } else { "sites" };
+        let worker_word = if count == 1 { "worker" } else { "workers" };
+        match (baseline_seconds, mode_tag) {
+            (Some(base_s), Some(tag)) => eprintln!(
+                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s, {tag})"
+            ),
+            (Some(base_s), None) => eprintln!(
+                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s)"
+            ),
+            (None, Some(tag)) => eprintln!(
+                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, {tag})"
+            ),
+            (None, None) => eprintln!(
+                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word})"
+            ),
+        }
+        Self {
+            file_key,
+            total,
+            started: Instant::now(),
+            completed: AtomicUsize::new(0),
+            killed: AtomicUsize::new(0),
+            survived: AtomicUsize::new(0),
+            timeout: AtomicUsize::new(0),
+            results: Mutex::new(Vec::with_capacity(total)),
+            checkpoint,
+        }
+    }
+
+    fn record(&self, site: &Site, outcome: SiteRunOutcome) {
+        match outcome.label {
+            "KILLED" => {
+                self.killed.fetch_add(1, Ordering::Relaxed);
+            }
+            "TIMEOUT" => {
+                self.timeout.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.survived.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let done = self.completed.fetch_add(1, Ordering::AcqRel) + 1;
+        eprintln!(
+            "[mutator] [{done}/{}] {:<8} {}:{} {} ({:.1}s)",
+            self.total,
+            outcome.label,
+            self.file_key,
+            site.line,
+            site.description(),
+            outcome.seconds,
+        );
+        {
+            let mut out_guard = self.results.lock().expect("results lock");
+            out_guard.push((site.mutation_id.clone(), outcome.status.clone()));
+        }
+        if let Some(sink) = self.checkpoint {
+            sink.record_outcome(&site.mutation_id, &outcome.status);
+        }
+    }
+
+    fn finish(self, outcomes: &mut HashMap<String, String>) {
+        eprintln!(
+            "[mutator] DONE  {} (killed={}, survived={}, timeout={}, elapsed={:.1}s)",
+            self.file_key,
+            self.killed.load(Ordering::Relaxed),
+            self.survived.load(Ordering::Relaxed),
+            self.timeout.load(Ordering::Relaxed),
+            self.started.elapsed().as_secs_f64(),
+        );
+        for (id, status) in self.results.into_inner().expect("results unwrap") {
+            outcomes.insert(id, status);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_mutants_with_context<R: Runner + Sync>(
+fn run_subprocess_pool<R: Runner + Sync>(
     source: &Path,
     sites: &[Site],
     max_workers: Option<usize>,
     runner: &R,
     cfg: &MutantRunConfig<'_>,
     outcomes: &mut HashMap<String, String>,
-    ctx: &mut WorkerContext,
+    importers: &HashSet<String>,
     baseline_seconds: Option<f64>,
+    checkpoint: Option<&dyn CheckpointSink>,
+    extra_config: Option<&str>,
 ) -> std::io::Result<()> {
     if sites.is_empty() {
         return Ok(());
@@ -927,47 +1171,32 @@ pub(crate) fn run_mutants_with_context<R: Runner + Sync>(
 
     let relative = relative_posix(source, &root_resolved)
         .ok_or_else(|| std::io::Error::other("source is outside project root"))?;
-    let importers = ctx.importers_of(&root_resolved, &relative);
     let count = worker_count(sites.len(), max_workers);
-    let directories = create_workers_with_importers(
-        &base,
-        &root_resolved,
-        &relative,
-        cfg.original,
+    let directories = create_workers_with_extras(&WorkerOverlaySpec {
+        base: &base,
+        root_resolved: &root_resolved,
+        relative: &relative,
+        original: cfg.original,
         count,
-        &importers,
-    )?;
+        importers,
+        cwd: cfg.cwd,
+        extra_config,
+    })?;
 
-    let started = Instant::now();
-    let total = sites.len();
-    let site_word = if total == 1 { "site" } else { "sites" };
-    let worker_word = if count == 1 { "worker" } else { "workers" };
-    match baseline_seconds {
-        Some(base_s) => eprintln!(
-            "[mutator] START {} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s)",
-            cfg.file_key
-        ),
-        None => eprintln!(
-            "[mutator] START {} ({total} {site_word}, {count} {worker_word})",
-            cfg.file_key
-        ),
-    }
-    let completed = AtomicUsize::new(0);
-    let killed_count = AtomicUsize::new(0);
-    let survived_count = AtomicUsize::new(0);
-    let timeout_count = AtomicUsize::new(0);
-
+    let tracker = ProgressTracker::new(
+        cfg.file_key,
+        sites.len(),
+        count,
+        baseline_seconds,
+        None,
+        checkpoint,
+    );
     let queue: Mutex<VecDeque<&Site>> = Mutex::new(sites.iter().collect());
-    let results: Mutex<Vec<(String, String)>> = Mutex::new(Vec::with_capacity(sites.len()));
 
     std::thread::scope(|scope| {
         for directory in &directories {
             let queue_ref = &queue;
-            let results_ref = &results;
-            let completed_ref = &completed;
-            let killed_ref = &killed_count;
-            let survived_ref = &survived_count;
-            let timeout_ref = &timeout_count;
+            let tracker_ref = &tracker;
             let rel_ref = relative.as_str();
             let work_dir = mapped_cwd(directory, &root_resolved, cfg.cwd);
             scope.spawn(move || {
@@ -984,49 +1213,713 @@ pub(crate) fn run_mutants_with_context<R: Runner + Sync>(
                     }
                     let outcome =
                         execute_site_impl(directory, site, rel_ref, runner, cfg, &work_dir, false);
-                    match outcome.label {
-                        "KILLED" => {
-                            killed_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                        "TIMEOUT" => {
-                            timeout_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                        _ => {
-                            survived_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    let done = completed_ref.fetch_add(1, Ordering::AcqRel) + 1;
-                    eprintln!(
-                        "[mutator] [{done}/{total}] {:<8} {}:{} {} ({:.1}s)",
-                        outcome.label,
-                        cfg.file_key,
-                        site.line,
-                        site.description(),
-                        outcome.seconds,
-                    );
-                    let mut out_guard = results_ref.lock().expect("results lock");
-                    out_guard.push((site.mutation_id.clone(), outcome.status));
+                    tracker_ref.record(site, outcome);
                 }
             });
         }
     });
 
-    eprintln!(
-        "[mutator] DONE  {} (killed={}, survived={}, timeout={}, elapsed={:.1}s)",
-        cfg.file_key,
-        killed_count.load(Ordering::Relaxed),
-        survived_count.load(Ordering::Relaxed),
-        timeout_count.load(Ordering::Relaxed),
-        started.elapsed().as_secs_f64(),
-    );
-
-    for (id, status) in results.into_inner().expect("results unwrap") {
-        outcomes.insert(id, status);
-    }
+    tracker.finish(outcomes);
     cleanup.0 = None;
     delete_tree(&base)?;
     prune_empty_run_parents(&base);
     Ok(())
+}
+
+/// Mutate `sites` in parallel overlays of `root`, reusing `ctx`'s cached import graph across files.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_mutants_with_context<R: Runner + Sync>(
+    source: &Path,
+    sites: &[Site],
+    max_workers: Option<usize>,
+    runner: &R,
+    cfg: &MutantRunConfig<'_>,
+    outcomes: &mut HashMap<String, String>,
+    ctx: &mut WorkerContext,
+    baseline_seconds: Option<f64>,
+) -> std::io::Result<()> {
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let root_resolved = resolve_path(cfg.root);
+    let relative = relative_posix(source, &root_resolved)
+        .ok_or_else(|| std::io::Error::other("source is outside project root"))?;
+    let importers = ctx.importers_of(&root_resolved, &relative);
+    run_subprocess_pool(
+        source,
+        sites,
+        max_workers,
+        runner,
+        cfg,
+        outcomes,
+        &importers,
+        baseline_seconds,
+        None,
+        None,
+    )
+}
+
+fn tail_lines(output: &str, count: usize) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].join("\n")
+}
+
+fn resolve_subprocess_baseline<R: Runner>(
+    baselines: &mut BaselineCache,
+    key: BaselineKey,
+    runner: &R,
+    command: &Command,
+    cwd: &Path,
+) -> (bool, f64, String) {
+    if let Some(entry) = baselines.get(&key) {
+        return entry.clone();
+    }
+    let res = runner.run(command, cwd, None);
+    let entry = if res.code == 0 {
+        (true, res.seconds, String::new())
+    } else {
+        (false, res.seconds, tail_lines(&res.output, 20))
+    };
+    baselines.insert(key, entry.clone());
+    entry
+}
+
+fn execute_subprocess_plan<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    command: &Command,
+    cwd: &Path,
+    extra_config: Option<&str>,
+) -> PlanExecutionOutcome {
+    let key = (
+        crate::runner::command_key(command),
+        cwd.to_string_lossy().into_owned(),
+    );
+    let (ok, seconds, tail) = resolve_subprocess_baseline(baselines, key, runner, command, cwd);
+    if !ok {
+        return PlanExecutionOutcome::BaselineFailed {
+            command_display: display_command(command),
+            output_tail: tail,
+        };
+    }
+    let timeout = req.timeout_policy.compute_mutant(seconds);
+    let cfg = MutantRunConfig {
+        root: req.root,
+        original: req.original,
+        command,
+        cwd,
+        timeout,
+        file_key: req.file_key,
+    };
+    let mut outcomes = HashMap::new();
+    match run_subprocess_pool(
+        req.source,
+        req.selected,
+        req.max_workers,
+        runner,
+        &cfg,
+        &mut outcomes,
+        req.importers,
+        Some(seconds),
+        req.checkpoint,
+        extra_config,
+    ) {
+        Ok(()) => PlanExecutionOutcome::Completed { outcomes },
+        Err(err) => PlanExecutionOutcome::OverlayError(err),
+    }
+}
+
+enum BaselineProbe {
+    Ready {
+        worker: Option<Box<VitestWorker>>,
+        seconds: f64,
+        config: Box<VitestConfig>,
+        fallback: Command,
+    },
+    TestFailed {
+        command_display: String,
+        output_tail: String,
+    },
+    FallbackToSubprocess {
+        reason: String,
+        record_cwd_disable: bool,
+        fallback: Command,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_widen_filter(source: FilterSource) -> bool {
+    matches!(source, FilterSource::ImportGraph | FilterSource::RelatedFallback)
+}
+
+fn handle_probe_no_specs(
+    mut worker: VitestWorker,
+    active_config: &mut VitestConfig,
+    active_fallback: &mut Command,
+    unfiltered_fallback: &Command,
+    boot_timeout: f64,
+) -> Result<VitestWorker, BaselineProbe> {
+    if !can_widen_filter(active_config.filter_source) {
+        worker.close();
+        return Err(BaselineProbe::FallbackToSubprocess {
+            reason: "explicit filter matched 0 specs".into(),
+            record_cwd_disable: false,
+            fallback: active_fallback.clone(),
+        });
+    }
+    match worker.widen_to_unfiltered(boot_timeout) {
+        Ok(()) => {
+            active_config.test_filters.clear();
+            active_config.filter_source = FilterSource::Unfiltered;
+            active_config.related_source = None;
+            *active_fallback = unfiltered_fallback.clone();
+            Ok(worker)
+        }
+        Err(err) => {
+            worker.close();
+            Err(BaselineProbe::FallbackToSubprocess {
+                reason: err.to_string(),
+                record_cwd_disable: true,
+                fallback: unfiltered_fallback.clone(),
+            })
+        }
+    }
+}
+
+enum BaselineDisposition {
+    ReadyWithWorker {
+        seconds: f64,
+        config: Box<VitestConfig>,
+        fallback: Command,
+    },
+    CloseAndReturn(BaselineProbe),
+    ReturnWithoutClose(BaselineProbe),
+}
+
+fn classify_baseline_outcome(
+    outcome: Result<VitestRunOutcome, crate::vitest::VitestDriverError>,
+    baseline_key: BaselineKey,
+    active_config: VitestConfig,
+    active_fallback: Command,
+    baselines: &mut BaselineCache,
+) -> BaselineDisposition {
+    match outcome {
+        Ok(VitestRunOutcome::Completed { passed: true, seconds, .. }) => {
+            baselines.insert(baseline_key, (true, seconds, String::new()));
+            BaselineDisposition::ReadyWithWorker {
+                seconds,
+                config: Box::new(active_config),
+                fallback: active_fallback,
+            }
+        }
+        Ok(VitestRunOutcome::Completed { passed: false, failed_tests, seconds, output_tail, .. })
+            if failed_tests > 0 =>
+        {
+            baselines.insert(baseline_key, (false, seconds, output_tail.clone()));
+            BaselineDisposition::CloseAndReturn(BaselineProbe::TestFailed {
+                command_display: display_command(&active_fallback),
+                output_tail,
+            })
+        }
+        Ok(VitestRunOutcome::Completed { output_tail, .. }) => {
+            let reason = if output_tail.is_empty() {
+                "Vitest baseline crashed with 0 test failures".into()
+            } else {
+                tail_lines(&output_tail, 3)
+            };
+            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess {
+                reason,
+                record_cwd_disable: true,
+                fallback: active_fallback,
+            })
+        }
+        Ok(VitestRunOutcome::TimedOut { seconds }) => {
+            BaselineDisposition::ReturnWithoutClose(BaselineProbe::FallbackToSubprocess {
+                reason: format!("Vitest baseline timed out after {seconds:.1}s"),
+                record_cwd_disable: false,
+                fallback: active_fallback,
+            })
+        }
+        Err(err) => BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess {
+            reason: err.to_string(),
+            record_cwd_disable: true,
+            fallback: active_fallback,
+        }),
+    }
+}
+
+fn classify_baseline_run(
+    worker: VitestWorker,
+    outcome: Result<VitestRunOutcome, crate::vitest::VitestDriverError>,
+    baseline_key: BaselineKey,
+    active_config: VitestConfig,
+    active_fallback: Command,
+    baselines: &mut BaselineCache,
+) -> BaselineProbe {
+    match classify_baseline_outcome(outcome, baseline_key, active_config, active_fallback, baselines) {
+        BaselineDisposition::ReadyWithWorker { seconds, config, fallback } => BaselineProbe::Ready {
+            worker: Some(Box::new(worker)),
+            seconds,
+            config,
+            fallback,
+        },
+        BaselineDisposition::CloseAndReturn(probe) => {
+            worker.close();
+            probe
+        }
+        BaselineDisposition::ReturnWithoutClose(probe) => probe,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_vitest_baseline(
+    driver_path: &Path,
+    worker_root: &Path,
+    work_dir: &Path,
+    baseline_key: BaselineKey,
+    initial_config: &VitestConfig,
+    initial_fallback: &Command,
+    unfiltered_fallback: &Command,
+    boot_timeout: f64,
+    verbose: bool,
+    baselines: &mut BaselineCache,
+) -> BaselineProbe {
+    if let Some((ok, seconds, tail)) = baselines.get(&baseline_key) {
+        return if !*ok {
+            BaselineProbe::TestFailed {
+                command_display: display_command(initial_fallback),
+                output_tail: tail.clone(),
+            }
+        } else {
+            BaselineProbe::Ready {
+                worker: None,
+                seconds: *seconds,
+                config: Box::new(initial_config.clone()),
+                fallback: initial_fallback.clone(),
+            }
+        };
+    }
+
+    let mut active_config = initial_config.clone();
+    let mut active_fallback = initial_fallback.clone();
+    let mut worker = match VitestWorker::spawn(
+        driver_path,
+        worker_root,
+        work_dir,
+        &active_config,
+        boot_timeout,
+        verbose,
+    ) {
+        Ok(SpawnOutcome::Ready(w)) => w,
+        Ok(SpawnOutcome::NoSpecs(w)) => match handle_probe_no_specs(
+            w,
+            &mut active_config,
+            &mut active_fallback,
+            unfiltered_fallback,
+            boot_timeout,
+        ) {
+            Ok(widened) => widened,
+            Err(early) => return early,
+        },
+        Err(err) => {
+            return BaselineProbe::FallbackToSubprocess {
+                reason: err.to_string(),
+                record_cwd_disable: true,
+                fallback: active_fallback,
+            };
+        }
+    };
+
+    let outcome = worker.run_baseline(None);
+    classify_baseline_run(
+        worker,
+        outcome,
+        baseline_key,
+        active_config,
+        active_fallback,
+        baselines,
+    )
+}
+
+struct PersistentSlot {
+    driver_path: PathBuf,
+    worker_root: PathBuf,
+    work_dir: PathBuf,
+    config: VitestConfig,
+    fallback: Command,
+    unfiltered_fallback: Command,
+    boot_timeout: f64,
+    mutant_timeout: f64,
+    verbose: bool,
+    worker: Option<VitestWorker>,
+    restarts: usize,
+    fallen_back: bool,
+}
+
+impl PersistentSlot {
+    const MAX_CRASH_RESTARTS: usize = 2;
+
+    fn widen_after_no_specs(&mut self, mut worker: VitestWorker) -> Result<VitestWorker, String> {
+        if can_widen_filter(self.config.filter_source)
+            && worker.widen_to_unfiltered(self.boot_timeout).is_ok()
+        {
+            self.config.test_filters.clear();
+            self.config.filter_source = FilterSource::Unfiltered;
+            self.config.related_source = None;
+            self.fallback = self.unfiltered_fallback.clone();
+            Ok(worker)
+        } else {
+            worker.close();
+            Err("matched 0 specs in worker".into())
+        }
+    }
+
+    fn spawn_worker_with_widen(&mut self) -> Result<VitestWorker, String> {
+        match VitestWorker::spawn(
+            &self.driver_path,
+            &self.worker_root,
+            &self.work_dir,
+            &self.config,
+            self.boot_timeout,
+            self.verbose,
+        ) {
+            Ok(SpawnOutcome::Ready(w)) => Ok(w),
+            Ok(SpawnOutcome::NoSpecs(w)) => self.widen_after_no_specs(w),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Result<&mut VitestWorker, String> {
+        if self.worker.is_none() {
+            let w = self.spawn_worker_with_widen()?;
+            self.worker = Some(w);
+        }
+        self.worker.as_mut().ok_or_else(|| "missing worker".to_string())
+    }
+
+    fn handle_mutant_run_result(
+        &mut self,
+        res: Result<VitestRunOutcome, crate::vitest::VitestDriverError>,
+    ) -> Option<SiteRunOutcome> {
+        match res {
+            Ok(VitestRunOutcome::Completed { passed, seconds, dirty, .. }) => {
+                if dirty && let Some(w) = self.worker.take() {
+                    w.close();
+                }
+                let (status, label) = if passed { ("survived", "SURVIVED") } else { ("killed", "KILLED") };
+                Some(SiteRunOutcome { status: status.into(), label, seconds })
+            }
+            Ok(VitestRunOutcome::TimedOut { seconds }) => {
+                self.worker = None;
+                Some(SiteRunOutcome { status: "killed".into(), label: "TIMEOUT", seconds })
+            }
+            Err(err) => {
+                self.worker = None;
+                self.restarts += 1;
+                if self.restarts > Self::MAX_CRASH_RESTARTS {
+                    self.fallen_back = true;
+                    eprintln!("[mutator] WARN: persistent Vitest crashed repeatedly ({err}); worker falling back to subprocess.");
+                }
+                None
+            }
+        }
+    }
+
+    fn run_persistent_attempt(
+        &mut self,
+        relative: &str,
+        destination: &Path,
+    ) -> Option<SiteRunOutcome> {
+        let mutant_timeout = self.mutant_timeout;
+        let worker = match self.ensure_worker() {
+            Ok(w) => w,
+            Err(reason) => {
+                self.fallen_back = true;
+                eprintln!("[mutator] WARN: persistent Vitest worker failed ({reason}); falling back to subprocess.");
+                return None;
+            }
+        };
+        let res = worker.run_mutant(relative, destination, mutant_timeout);
+        self.handle_mutant_run_result(res)
+    }
+
+    fn run_site<R: Runner>(
+        &mut self,
+        runner: &R,
+        site: &Site,
+        relative: &str,
+        file_key: &str,
+        original: &[u8],
+    ) -> SiteRunOutcome {
+        let Some(destination) =
+            prepare_site_mutation(&self.worker_root, site, relative, file_key, original)
+        else {
+            return SiteRunOutcome {
+                status: "survived".to_string(),
+                label: "SKIPPED",
+                seconds: 0.0,
+            };
+        };
+
+        if !self.fallen_back
+            && let Some(outcome) = self.run_persistent_attempt(relative, &destination)
+        {
+            return outcome;
+        }
+        let res = runner.run(&self.fallback, &self.work_dir, Some(self.mutant_timeout));
+        outcome_from_command(res.seconds, res.timed_out, res.code)
+    }
+
+    fn close(mut self) {
+        if let Some(w) = self.worker.take() {
+            w.close();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_persistent_worker_threads<R: Runner + Sync>(
+    directories: &[PathBuf],
+    driver_path: &Path,
+    root_resolved: &Path,
+    cwd: &Path,
+    relative: &str,
+    req: &FileExecutionRequest<'_>,
+    runner: &R,
+    active_config: &VitestConfig,
+    active_fallback: &Command,
+    unfiltered_fallback: &Command,
+    boot_timeout: f64,
+    mutant_timeout: f64,
+    mut prebooted: Option<Box<VitestWorker>>,
+    tracker: &ProgressTracker<'_>,
+) {
+    let queue: Mutex<VecDeque<&Site>> = Mutex::new(req.selected.iter().collect());
+    let mut slots: Vec<PersistentSlot> = directories
+        .iter()
+        .enumerate()
+        .map(|(idx, directory)| PersistentSlot {
+            driver_path: driver_path.to_path_buf(),
+            worker_root: directory.clone(),
+            work_dir: mapped_cwd(directory, root_resolved, cwd),
+            config: active_config.clone(),
+            fallback: active_fallback.clone(),
+            unfiltered_fallback: unfiltered_fallback.clone(),
+            boot_timeout,
+            mutant_timeout,
+            verbose: runner.is_verbose(),
+            worker: if idx == 0 { prebooted.take().map(|w| *w) } else { None },
+            restarts: 0,
+            fallen_back: false,
+        })
+        .collect();
+
+    std::thread::scope(|scope| {
+        for slot in &mut slots {
+            let queue_ref = &queue;
+            scope.spawn(move || {
+                loop {
+                    let Some(site) = queue_ref.lock().expect("queue lock").pop_front() else {
+                        break;
+                    };
+                    if runner.is_verbose() {
+                        eprintln!("{}:{} {}", req.file_key, site.line, site.description());
+                    }
+                    let outcome = slot.run_site(runner, site, relative, req.file_key, req.original);
+                    tracker.record(site, outcome);
+                }
+            });
+        }
+    });
+    for slot in slots {
+        slot.close();
+    }
+}
+
+struct PreparedPersistentWorkspace {
+    root_resolved: PathBuf,
+    relative: String,
+    base: PathBuf,
+    directories: Vec<PathBuf>,
+    driver_path: PathBuf,
+    count: usize,
+}
+
+fn prepare_persistent_workspace(
+    req: &FileExecutionRequest<'_>,
+    cwd: &Path,
+    extra_config: Option<&str>,
+) -> Result<PreparedPersistentWorkspace, PlanExecutionOutcome> {
+    let root_resolved = resolve_path(req.root);
+    let Some(relative) = relative_posix(req.source, &root_resolved) else {
+        return Err(PlanExecutionOutcome::OverlayError(std::io::Error::other(
+            "source is outside project root",
+        )));
+    };
+    let base = acquire_run_dir(&root_resolved).map_err(PlanExecutionOutcome::OverlayError)?;
+    let count = worker_count(req.selected.len(), req.max_workers);
+    let spec = WorkerOverlaySpec {
+        base: &base,
+        root_resolved: &root_resolved,
+        relative: &relative,
+        original: req.original,
+        count,
+        importers: req.importers,
+        cwd,
+        extra_config,
+    };
+    let directories = match create_workers_with_extras(&spec) {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            let _ = delete_tree(&base);
+            prune_empty_run_parents(&base);
+            return Err(PlanExecutionOutcome::OverlayError(err));
+        }
+    };
+    let driver_path = match crate::vitest::write_driver_script(&base) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = delete_tree(&base);
+            prune_empty_run_parents(&base);
+            return Err(PlanExecutionOutcome::OverlayError(err));
+        }
+    };
+    Ok(PreparedPersistentWorkspace {
+        root_resolved,
+        relative,
+        base,
+        directories,
+        driver_path,
+        count,
+    })
+}
+
+fn finish_persistent_workspace(
+    base: &Path,
+    mut cleanup: RunDirCleanup<'_>,
+    tracker: ProgressTracker<'_>,
+) -> PlanExecutionOutcome {
+    let mut outcomes = HashMap::new();
+    tracker.finish(&mut outcomes);
+    cleanup.0 = None;
+    if let Err(err) = delete_tree(base) {
+        return PlanExecutionOutcome::OverlayError(err);
+    }
+    prune_empty_run_parents(base);
+    PlanExecutionOutcome::Completed { outcomes }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_vitest_persistent_plan<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    ctx: &mut WorkerContext,
+    config: &VitestConfig,
+    fallback: &Command,
+    unfiltered_fallback: &Command,
+    cwd: &Path,
+) -> PlanExecutionOutcome {
+    if !runner.allows_persistent_sessions() || ctx.is_persistent_disabled(cwd) {
+        return execute_subprocess_plan(req, runner, baselines, fallback, cwd, config.config_file.as_deref());
+    }
+    let ws = match prepare_persistent_workspace(req, cwd, config.config_file.as_deref()) {
+        Ok(ws) => ws,
+        Err(early) => return early,
+    };
+    let cleanup = RunDirCleanup(Some(&ws.base));
+    let boot_timeout = req.timeout_policy.persistent_boot();
+    let work_dir_0 = mapped_cwd(&ws.directories[0], &ws.root_resolved, cwd);
+    let probe = probe_vitest_baseline(
+        &ws.driver_path,
+        &ws.directories[0],
+        &work_dir_0,
+        req.plan.baseline_key(),
+        config,
+        fallback,
+        unfiltered_fallback,
+        boot_timeout,
+        runner.is_verbose(),
+        baselines,
+    );
+    let (prebooted, baseline_seconds, active_config, active_fallback) = match probe {
+        BaselineProbe::Ready { worker, seconds, config, fallback } => (worker, seconds, config, fallback),
+        BaselineProbe::TestFailed { command_display, output_tail } => {
+            drop(cleanup);
+            return PlanExecutionOutcome::BaselineFailed { command_display, output_tail };
+        }
+        BaselineProbe::FallbackToSubprocess { reason, record_cwd_disable, fallback: fb } => {
+            eprintln!("[mutator] WARN: persistent Vitest unavailable ({reason}); falling back to subprocess.");
+            if record_cwd_disable {
+                ctx.disable_persistent(cwd.to_path_buf());
+            }
+            drop(cleanup);
+            return execute_subprocess_plan(req, runner, baselines, &fb, cwd, config.config_file.as_deref());
+        }
+    };
+
+    let mutant_timeout = req.timeout_policy.compute_mutant(baseline_seconds);
+    let tracker = ProgressTracker::new(
+        req.file_key,
+        req.selected.len(),
+        ws.count,
+        Some(baseline_seconds),
+        Some("vitest-persistent"),
+        req.checkpoint,
+    );
+    run_persistent_worker_threads(
+        &ws.directories,
+        &ws.driver_path,
+        &ws.root_resolved,
+        cwd,
+        &ws.relative,
+        req,
+        runner,
+        &active_config,
+        &active_fallback,
+        unfiltered_fallback,
+        boot_timeout,
+        mutant_timeout,
+        prebooted,
+        &tracker,
+    );
+    finish_persistent_workspace(&ws.base, cleanup, tracker)
+}
+
+/// Unified per-file execution: runs baseline + overlays + parallel workers with automatic fallback.
+pub(crate) fn execute_file_plan<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    ctx: &mut WorkerContext,
+) -> PlanExecutionOutcome {
+    if req.selected.is_empty() {
+        return PlanExecutionOutcome::Completed {
+            outcomes: HashMap::new(),
+        };
+    }
+    match req.plan {
+        TestPlan::Subprocess { command, cwd } => {
+            execute_subprocess_plan(req, runner, baselines, command, cwd, None)
+        }
+        TestPlan::VitestPersistent {
+            config,
+            fallback,
+            unfiltered_fallback,
+            cwd,
+        } => execute_vitest_persistent_plan(
+            req,
+            runner,
+            baselines,
+            ctx,
+            config,
+            fallback,
+            unfiltered_fallback,
+            cwd,
+        ),
+    }
 }
 
 /// Mutate `sites` in parallel overlays of `root`, storing statuses in `outcomes`.
@@ -1588,5 +2481,457 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn create_workers_copies_vite_and_vitest_configs_privately_including_monorepo_cwd() {
+        let root = temp_dir("vite_configs_private");
+        let pkg = root.join("packages").join("web");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(root.join("vite.config.ts"), "export default { root: import.meta.dirname };\n").unwrap();
+        std::fs::write(root.join("vitest.config.mts"), "export default {};\n").unwrap();
+        std::fs::write(pkg.join("package.json"), "{\"name\":\"web\"}\n").unwrap();
+        std::fs::write(pkg.join("vite.config.ts"), "export default { test: {} };\n").unwrap();
+        std::fs::write(pkg.join("vitest.custom.mjs"), "export default {};\n").unwrap();
+        let target = pkg.join("src").join("logic.ts");
+        std::fs::write(&target, "export const x = 1;\n").unwrap();
+        let original = std::fs::read(&target).unwrap();
+
+        let base = new_run_dir(&root).unwrap();
+        let workers = create_workers_with_extras(&WorkerOverlaySpec {
+            base: &base,
+            root_resolved: &resolve_path(&root),
+            relative: "packages/web/src/logic.ts",
+            original: &original,
+            count: 2,
+            importers: &HashSet::new(),
+            cwd: &pkg,
+            extra_config: Some("vitest.custom.mjs"),
+        })
+        .unwrap();
+        for w in &workers {
+            for rel in [
+                PathBuf::from("vite.config.ts"),
+                PathBuf::from("vitest.config.mts"),
+                PathBuf::from("packages/web/package.json"),
+                PathBuf::from("packages/web/vite.config.ts"),
+                PathBuf::from("packages/web/vitest.custom.mjs"),
+            ] {
+                let path = w.join(&rel);
+                assert!(path.is_file(), "missing {}", path.display());
+                assert!(
+                    !std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "expected real private copy, got symlink at {}",
+                    path.display()
+                );
+            }
+        }
+        delete_tree(&base).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_file_plan_invokes_checkpoint_sink_for_each_site() {
+        struct BaselinePassKillMutants {
+            calls: AtomicUsize,
+        }
+        impl Runner for BaselinePassKillMutants {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn run(&self, _command: &Command, _cwd: &Path, _timeout: Option<f64>) -> CommandResult {
+                let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+                CommandResult {
+                    code: i32::from(idx > 0),
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: String::new(),
+                }
+            }
+        }
+        struct RecordingSink(Mutex<Vec<(String, String)>>);
+        impl CheckpointSink for RecordingSink {
+            fn record_outcome(&self, mutation_id: &str, status: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((mutation_id.to_string(), status.to_string()));
+            }
+        }
+
+        let root = temp_dir("checkpoint_sink");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let src_path = root.join("src").join("ops.py");
+        let original = b"def ops(a, b):\n    return a + b\n";
+        std::fs::write(&src_path, original).unwrap();
+        let plus_pos = original.iter().position(|&b| b == b'+').unwrap();
+        let sites = vec![Site {
+            file: "src/ops.py".into(),
+            namespace: "ops".into(),
+            form_id: "defn/ops".into(),
+            name: "ops".into(),
+            line: 2,
+            start: plus_pos,
+            end: plus_pos + 1,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "m1".into(),
+            anchor_line: 2,
+        }];
+        let plan = TestPlan::subprocess(Command::Argv(vec!["pytest".into()]), root.clone());
+        let importers = HashSet::new();
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let req = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/ops.py",
+            original,
+            selected: &sites,
+            plan: &plan,
+            importers: &importers,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            checkpoint: Some(&sink),
+        };
+        let runner = BaselinePassKillMutants {
+            calls: AtomicUsize::new(0),
+        };
+        let mut baselines = BaselineCache::new();
+        let mut ctx = WorkerContext::new();
+        match execute_file_plan(&req, &runner, &mut baselines, &mut ctx) {
+            PlanExecutionOutcome::Completed { outcomes } => {
+                assert_eq!(outcomes.get("m1").map(String::as_str), Some("killed"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(
+            sink.0.lock().unwrap().as_slice(),
+            &[("m1".to_string(), "killed".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_file_plan_runs_vitest_persistent_session_and_fallbacks() {
+        struct FallbackRunner;
+        impl Runner for FallbackRunner {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn allows_persistent_sessions(&self) -> bool {
+                true
+            }
+            fn run(&self, _command: &Command, _cwd: &Path, _timeout: Option<f64>) -> CommandResult {
+                CommandResult {
+                    code: 1,
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: "fallback killed".into(),
+                }
+            }
+        }
+
+        let root = temp_dir("vitest_persistent_plan");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules").join("vitest")).unwrap();
+        let src_path = root.join("src").join("calc.ts");
+        let original = b"export function calc(a: number, b: number) { return a + b; }\n";
+        std::fs::write(&src_path, original).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"fake-vitest-app","type":"module"}"#).unwrap();
+        std::fs::write(
+            root.join("node_modules").join("vitest").join("package.json"),
+            r#"{"name":"vitest","type":"module","exports":{"./node":"./node.mjs"}}"#,
+        )
+        .unwrap();
+
+        let state_file = root.join("init_seen.txt").to_string_lossy().replace('\\', "/");
+        let fake_vitest = format!(
+            r#"import fs from 'node:fs';
+import path from 'node:path';
+
+export async function createVitest(_mode, _cli, overrides) {{
+  const root = process.cwd();
+  const statePath = {state_path:?};
+  const moduleObj = {{
+    moduleId: 'calc.spec.ts',
+    _failed: false,
+    ok() {{ return !this._failed; }},
+    errors() {{ return []; }},
+    children: {{
+      allTests() {{
+        return [{{
+          name: 'calc',
+          fullName: 'calc adds numbers',
+          result: () => ({{
+            state: moduleObj._failed ? 'failed' : 'passed',
+            errors: moduleObj._failed ? [{{ message: 'mismatch' }}] : [],
+          }}),
+        }}];
+      }},
+    }},
+  }};
+  return {{
+    config: {{ root, related: undefined, changed: false, cacheDir: overrides?.cacheDir }},
+    projects: [{{ vite: {{ moduleGraph: {{ getModulesByFile: () => [], invalidateModule() {{}}, fileToModulesMap: new Map() }} }} }}],
+    watcher: {{ changedTests: new Set(), invalidates: new Set(), handleFileChanged() {{}} }},
+    state: {{
+      filesMap: new Map(),
+      idMap: new Map(),
+      errorsSet: new Set(),
+      pathsSet: new Set(),
+      getTestModules: () => [moduleObj],
+    }},
+    invalidateFile() {{}},
+    async getRelevantTestSpecifications() {{
+      if (!fs.existsSync(statePath)) {{
+        fs.writeFileSync(statePath, '1');
+        return [];
+      }}
+      return [{{ moduleId: 'calc.spec.ts' }}];
+    }},
+    async globTestSpecifications() {{
+      return [{{ moduleId: 'calc.spec.ts' }}];
+    }},
+    async runTestSpecifications() {{
+      const body = fs.readFileSync(path.join(root, 'src', 'calc.ts'), 'utf8');
+      if (body.includes('a / b')) throw new Error('dirty crash');
+      if (body.includes('a % b')) process.exit(2);
+      moduleObj._failed = body.includes('a - b');
+      return {{ testModules: [moduleObj], unhandledErrors: [] }};
+    }},
+    async close() {{}},
+  }};
+}}
+"#,
+            state_path = state_file,
+        );
+        std::fs::write(root.join("node_modules").join("vitest").join("node.mjs"), fake_vitest).unwrap();
+
+        let plus_pos = original.iter().position(|&b| b == b'+').unwrap();
+        let make_site = |id: &str, mutant: &str| Site {
+            file: "src/calc.ts".into(),
+            namespace: "calc".into(),
+            form_id: "fn/calc".into(),
+            name: "calc".into(),
+            line: 1,
+            start: plus_pos,
+            end: plus_pos + 1,
+            original: "+".into(),
+            mutant: mutant.into(),
+            category: "arithmetic".into(),
+            mutation_id: id.into(),
+            anchor_line: 1,
+        };
+        let sites = vec![
+            make_site("m-kill", "-"),
+            make_site("m-survive", "*"),
+            make_site("m-dirty", "/"),
+            make_site("m-crash", "%"),
+        ];
+
+        let cfg = crate::vitest::VitestConfig {
+            test_filters: vec!["src/calc.spec.ts".into()],
+            filter_source: crate::vitest::FilterSource::ImportGraph,
+            related_source: Some("src/calc.ts".into()),
+            launcher: crate::vitest::VitestLauncher::VitePlus,
+            config_file: None,
+            projects: Vec::new(),
+            test_name_pattern: None,
+            environment: None,
+            pool: None,
+            isolate: None,
+            globals: None,
+            dir: None,
+            vitest_root: None,
+            pass_with_no_tests: false,
+            test_timeout_ms: None,
+        };
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(cfg),
+            fallback: Command::Argv(vec!["vp".into(), "test".into(), "src/calc.spec.ts".into()]),
+            unfiltered_fallback: Command::Argv(vec!["vp".into(), "test".into()]),
+            cwd: root.clone(),
+        };
+        let importers = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/calc.ts",
+            original,
+            selected: &sites,
+            plan: &plan,
+            importers: &importers,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            checkpoint: None,
+        };
+        let mut baselines = BaselineCache::new();
+        let mut ctx = WorkerContext::new();
+        match execute_file_plan(&req, &FallbackRunner, &mut baselines, &mut ctx) {
+            PlanExecutionOutcome::Completed { outcomes } => {
+                assert_eq!(outcomes.get("m-kill").map(String::as_str), Some("killed"));
+                assert_eq!(outcomes.get("m-survive").map(String::as_str), Some("survived"));
+                assert_eq!(outcomes.get("m-dirty").map(String::as_str), Some("killed"));
+                assert_eq!(outcomes.get("m-crash").map(String::as_str), Some("killed"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Second run hits BaselineCache (worker: None) and spawns via ensure_worker + widen.
+        let _ = std::fs::remove_file(root.join("init_seen.txt"));
+        let cached_sites = vec![make_site("m-survive-2", "*")];
+        let req2 = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/calc.ts",
+            original,
+            selected: &cached_sites,
+            plan: &plan,
+            importers: &importers,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            checkpoint: None,
+        };
+        match execute_file_plan(&req2, &FallbackRunner, &mut baselines, &mut ctx) {
+            PlanExecutionOutcome::Completed { outcomes } => {
+                assert_eq!(outcomes.get("m-survive-2").map(String::as_str), Some("survived"));
+            }
+            other => panic!("expected cached Completed, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_baseline_outcome_and_mutant_timeout_cover_all_branches() {
+        let cfg = crate::vitest::VitestConfig {
+            test_filters: Vec::new(),
+            filter_source: crate::vitest::FilterSource::Unfiltered,
+            related_source: None,
+            launcher: crate::vitest::VitestLauncher::VitePlus,
+            config_file: None,
+            projects: Vec::new(),
+            test_name_pattern: None,
+            environment: None,
+            pool: None,
+            isolate: None,
+            globals: None,
+            dir: None,
+            vitest_root: None,
+            pass_with_no_tests: false,
+            test_timeout_ms: None,
+        };
+        let fallback = Command::Argv(vec!["vp".into(), "test".into()]);
+        let key = (Vec::new(), ".".to_string());
+        let mut baselines = BaselineCache::new();
+
+        assert!(matches!(
+            classify_baseline_outcome(
+                Ok(VitestRunOutcome::Completed {
+                    passed: true,
+                    seconds: 1.2,
+                    failed_tests: 0,
+                    dirty: false,
+                    output_tail: String::new(),
+                }),
+                key.clone(),
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::ReadyWithWorker { .. }
+        ));
+        assert!(matches!(
+            classify_baseline_outcome(
+                Ok(VitestRunOutcome::Completed {
+                    passed: false,
+                    seconds: 0.9,
+                    failed_tests: 2,
+                    dirty: false,
+                    output_tail: "boom".into(),
+                }),
+                key.clone(),
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::CloseAndReturn(BaselineProbe::TestFailed { .. })
+        ));
+        assert!(matches!(
+            classify_baseline_outcome(
+                Ok(VitestRunOutcome::Completed {
+                    passed: false,
+                    seconds: 0.4,
+                    failed_tests: 0,
+                    dirty: true,
+                    output_tail: String::new(),
+                }),
+                key.clone(),
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, .. })
+        ));
+        assert!(matches!(
+            classify_baseline_outcome(
+                Ok(VitestRunOutcome::Completed {
+                    passed: false,
+                    seconds: 0.4,
+                    failed_tests: 0,
+                    dirty: true,
+                    output_tail: "l1\nl2\nl3\nl4".into(),
+                }),
+                key.clone(),
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess { .. })
+        ));
+        assert!(matches!(
+            classify_baseline_outcome(
+                Ok(VitestRunOutcome::TimedOut { seconds: 10.0 }),
+                key.clone(),
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::ReturnWithoutClose(BaselineProbe::FallbackToSubprocess { record_cwd_disable: false, .. })
+        ));
+        assert!(matches!(
+            classify_baseline_outcome(
+                Err(crate::vitest::VitestDriverError::BootTimeout { seconds: 5.0 }),
+                key,
+                cfg.clone(),
+                fallback.clone(),
+                &mut baselines,
+            ),
+            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, .. })
+        ));
+
+        let mut slot = PersistentSlot {
+            driver_path: PathBuf::from("driver.mjs"),
+            worker_root: PathBuf::from("."),
+            work_dir: PathBuf::from("."),
+            config: cfg,
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback,
+            boot_timeout: 5.0,
+            mutant_timeout: 5.0,
+            verbose: false,
+            worker: None,
+            restarts: 0,
+            fallen_back: false,
+        };
+        let timeout_outcome = slot
+            .handle_mutant_run_result(Ok(VitestRunOutcome::TimedOut { seconds: 3.5 }))
+            .expect("TimedOut returns KILLED/TIMEOUT");
+        assert_eq!(timeout_outcome.status, "killed");
+        assert_eq!(timeout_outcome.label, "TIMEOUT");
+        assert!((timeout_outcome.seconds - 3.5).abs() < f64::EPSILON);
     }
 }

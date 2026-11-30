@@ -118,7 +118,7 @@ Every time you are asked to make a change follow:
 ## Mutator
 
 * Use the mutator tool (run `--scan --changed-lines --json` first to inspect touched sites, adding `--base <ref>` for committed diffs, exclude logging, telemetry, and non-decision boilerplate, then pass `--json` with `--lines` targeting only changed branch and decision logic; add `--no-metrics` for read-only intermediate checks).
-* When the default test suite is slow, pass `--test-command` scoped to the matching unit test file; if high-risk sites exceed a ~2 to 3 minute batch (`selected_sites * single_run_seconds / workers`), split them into sequential `--lines` batches rather than skipping risky branches or weakening assertions.
+* When the default test suite is slow, pass `--test-command` scoped to the matching unit test file (Vitest and `vp test` automatically scope via the import graph, inject `--bail=1` / single-worker, and reuse persistent Vitest workers unless `--no-persistent-runner` is passed; set `--timeout <seconds>` to cap runaway mutants); if high-risk sites exceed a ~2 to 3 minute batch (`selected_sites * single_run_seconds / workers`), split them into sequential `--lines` batches rather than skipping risky branches or weakening assertions.
 * Cover the uncovered.
 * Kill the survivors.
 * Delete dead code.

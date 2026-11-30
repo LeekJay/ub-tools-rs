@@ -1,0 +1,9 @@
+{
+  "name": "mutator-vitest-driver",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/vitest_driver.test.mjs",
+    "coverage": "node --input-type=module -e \"import fs from 'node:fs'; import { execFileSync } from 'node:child_process'; fs.mkdirSync('../../target/coverage/typescript/crates__mutator', { recursive: true }); execFileSync(process.execPath, ['--test', '--experimental-test-coverage', '--test-reporter=lcov', '--test-reporter-destination=../../target/coverage/typescript/crates__mutator/lcov.info', 'tests/vitest_driver.test.mjs'], { stdio: 'inherit' });\""
+  }
+}

@@ -1,19 +1,127 @@
 //! Run a project's tests, and decide the command for each language.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::path_util::{relative_posix, resolve_path};
+
+/// Per-mutant timeout policy combining baseline-relative scaling and optional hard cap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeoutPolicy {
+    /// Multiplier over measured baseline duration (default 10.0, floor 2.0s).
+    pub factor: f64,
+    /// Hard upper bound in seconds from `--timeout <seconds>`.
+    pub max_seconds: Option<f64>,
+}
+
+impl Default for TimeoutPolicy {
+    fn default() -> Self {
+        Self {
+            factor: 10.0,
+            max_seconds: None,
+        }
+    }
+}
+
+impl TimeoutPolicy {
+    pub const FLOOR_SECONDS: f64 = 2.0;
+    const PERSISTENT_BOOT_FLOOR_SECONDS: f64 = 30.0;
+    const PERSISTENT_BOOT_DEFAULT_SECONDS: f64 = 60.0;
+
+    /// Mutant execution timeout: `max(2.0, baseline * factor)`, capped by `max_seconds`.
+    pub fn compute_mutant(&self, baseline_seconds: f64) -> f64 {
+        let scaled = Self::FLOOR_SECONDS.max((baseline_seconds * self.factor).max(0.0));
+        match self.max_seconds {
+            Some(cap) => scaled.min(cap),
+            None => scaled,
+        }
+    }
+
+    /// Generous cold-boot timeout for persistent Vitest startup so a tight `--timeout`
+    /// never kills cold config/Vite loading.
+    pub fn persistent_boot(&self) -> f64 {
+        match self.max_seconds {
+            Some(cap) => Self::PERSISTENT_BOOT_FLOOR_SECONDS.max(cap * 2.0),
+            None => Self::PERSISTENT_BOOT_DEFAULT_SECONDS,
+        }
+    }
+}
+
+/// Whether persistent per-worker runners may be used (`--no-persistent-runner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PersistentRunnerMode {
+    #[default]
+    Auto,
+    Disabled,
+}
 
 /// Either a shell command string (`--test-command`) or an argument vector.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Command {
     Shell(String),
     Argv(Vec<String>),
+}
+
+pub(crate) fn command_key(command: &Command) -> Vec<String> {
+    match command {
+        Command::Shell(s) => vec!["sh".to_string(), s.clone()],
+        Command::Argv(args) => {
+            let mut key = Vec::with_capacity(args.len() + 1);
+            key.push("argv".to_string());
+            key.extend(args.iter().cloned());
+            key
+        }
+    }
+}
+
+/// Discriminated test execution strategy for a single source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TestPlan {
+    Subprocess {
+        command: Command,
+        cwd: PathBuf,
+    },
+    VitestPersistent {
+        config: Box<crate::vitest::VitestConfig>,
+        fallback: Command,
+        unfiltered_fallback: Command,
+        cwd: PathBuf,
+    },
+}
+
+impl TestPlan {
+    pub(crate) fn subprocess(command: Command, cwd: PathBuf) -> Self {
+        Self::Subprocess { command, cwd }
+    }
+
+    pub(crate) fn baseline_key(&self) -> (Vec<String>, String) {
+        match self {
+            Self::Subprocess { command, cwd } => (
+                command_key(command),
+                cwd.to_string_lossy().into_owned(),
+            ),
+            Self::VitestPersistent { config, cwd, .. } => (
+                config.baseline_identity(),
+                cwd.to_string_lossy().into_owned(),
+            ),
+        }
+    }
+}
+
+/// Inputs for Vitest-aware test planning.
+pub(crate) struct TestPlanRequest<'a> {
+    pub root: &'a Path,
+    pub source: &'a Path,
+    pub language: &'a str,
+    pub override_cmd: Option<&'a str>,
+    pub importers: &'a HashSet<String>,
+    pub persistent_mode: PersistentRunnerMode,
+    pub allows_persistent: bool,
 }
 
 /// Output and status from running one command.
@@ -121,7 +229,12 @@ fn shlex_quote(part: &str) -> String {
     format!("'{}'", part.replace('\'', "'\"'\"'"))
 }
 
-fn apply_process_group(cmd: &mut ProcessCommand) {
+const OUTPUT_CAPTURE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+const TIMEOUT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const NORMAL_PIPE_MAX_DRAIN: Duration = Duration::from_secs(2);
+const POST_KILL_WAIT_LIMIT: Duration = Duration::from_millis(500);
+
+pub(crate) fn apply_process_group(cmd: &mut ProcessCommand) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -135,7 +248,7 @@ fn apply_process_group(cmd: &mut ProcessCommand) {
     }
 }
 
-fn terminate_process_tree(child: &mut Child) {
+pub(crate) fn terminate_process_tree(child: &mut Child) {
     let pid = child.id();
     #[cfg(windows)]
     {
@@ -163,12 +276,95 @@ fn terminate_process_tree(child: &mut Child) {
     }
 }
 
-fn build_process_command(command: &Command) -> ProcessCommand {
+fn check_candidate_file(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    }
+    #[cfg(windows)]
+    {
+        if path.extension().is_none() {
+            let exts: Vec<String> = std::env::var("PATHEXT")
+                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            let base = path.to_string_lossy();
+            for ext in &exts {
+                let with_ext = PathBuf::from(format!("{base}{ext}"));
+                if with_ext.is_file() {
+                    return Some(std::path::absolute(&with_ext).unwrap_or(with_ext));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    None
+}
+
+/// Resolve an executable name or relative path against `cwd` and `PATH` (including Windows `PATHEXT`).
+pub(crate) fn which_program(name: &str, cwd: &Path) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(name);
+    if candidate.is_absolute() {
+        return check_candidate_file(candidate);
+    }
+    if candidate.components().count() > 1 {
+        return check_candidate_file(&cwd.join(candidate));
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        if let Some(found) = check_candidate_file(&dir.join(name)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_comspec() -> OsString {
+    std::env::var_os("ComSpec")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var_os("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32").join("cmd.exe").into())
+        })
+        .unwrap_or_else(|| OsString::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn is_windows_batch_shim(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn build_process_command(command: &Command, cwd: &Path) -> ProcessCommand {
     match command {
         Command::Argv(args) => {
             if args.is_empty() {
                 return ProcessCommand::new("");
             }
+            #[cfg(windows)]
+            {
+                if let Some(resolved) = which_program(&args[0], cwd) {
+                    if is_windows_batch_shim(&resolved) {
+                        let mut proc = ProcessCommand::new(windows_comspec());
+                        proc.args(["/d", "/c"]).arg(&resolved).args(&args[1..]);
+                        return proc;
+                    }
+                    let mut proc = ProcessCommand::new(resolved);
+                    proc.args(&args[1..]);
+                    return proc;
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = cwd;
             let mut proc = ProcessCommand::new(&args[0]);
             proc.args(&args[1..]);
             proc
@@ -177,14 +373,7 @@ fn build_process_command(command: &Command) -> ProcessCommand {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                let comspec = std::env::var_os("ComSpec")
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| {
-                        std::env::var_os("SystemRoot")
-                            .map(|root| PathBuf::from(root).join("System32").join("cmd.exe").into())
-                    })
-                    .unwrap_or_else(|| OsString::from("cmd.exe"));
-                let mut proc = ProcessCommand::new(comspec);
+                let mut proc = ProcessCommand::new(windows_comspec());
                 proc.raw_arg(format!("/c \"{cmd}\""));
                 proc
             }
@@ -193,6 +382,25 @@ fn build_process_command(command: &Command) -> ProcessCommand {
                 let mut proc = ProcessCommand::new("/bin/sh");
                 proc.arg("-c").arg(cmd);
                 proc
+            }
+        }
+    }
+}
+
+pub(crate) fn reap_bounded(child: &mut Child, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    let mut sleep_ms = 2u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(sleep_ms)));
+                sleep_ms = (sleep_ms * 2).min(20);
             }
         }
     }
@@ -217,7 +425,7 @@ fn wait_with_timeout(child: &mut Child, timeout: Option<f64>) -> (i32, bool) {
                 let now = Instant::now();
                 if now >= deadline {
                     terminate_process_tree(child);
-                    let _ = child.wait();
+                    reap_bounded(child, POST_KILL_WAIT_LIMIT);
                     return (124, true);
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -225,17 +433,89 @@ fn wait_with_timeout(child: &mut Child, timeout: Option<f64>) -> (i32, bool) {
                 sleep_ms = (sleep_ms * 2).min(15);
             }
             Err(_) => {
-                let _ = child.wait();
+                reap_bounded(child, POST_KILL_WAIT_LIMIT);
                 return (1, false);
             }
         }
     }
 }
 
+struct PipeCapture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    eof_rx: mpsc::Receiver<()>,
+    reader_thread: std::thread::JoinHandle<()>,
+}
+
+fn spawn_pipe_capture(mut reader: std::io::PipeReader) -> PipeCapture {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let bytes_ref = Arc::clone(&bytes);
+    let (eof_tx, eof_rx) = mpsc::sync_channel::<()>(1);
+    let reader_thread = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut guard = bytes_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < OUTPUT_CAPTURE_LIMIT_BYTES {
+                        let room = OUTPUT_CAPTURE_LIMIT_BYTES - guard.len();
+                        guard.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        let _ = eof_tx.send(());
+    });
+    PipeCapture {
+        bytes,
+        eof_rx,
+        reader_thread,
+    }
+}
+
+fn finish_pipe_capture(capture: PipeCapture, child: &mut Child, timed_out: bool) -> String {
+    let PipeCapture {
+        bytes,
+        eof_rx,
+        reader_thread,
+    } = capture;
+    let drained = if timed_out {
+        !matches!(
+            eof_rx.recv_timeout(TIMEOUT_PIPE_DRAIN_GRACE),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    } else if !matches!(
+        eof_rx.recv_timeout(NORMAL_PIPE_MAX_DRAIN),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ) {
+        true
+    } else {
+        terminate_process_tree(child);
+        reap_bounded(child, POST_KILL_WAIT_LIMIT);
+        !matches!(
+            eof_rx.recv_timeout(TIMEOUT_PIPE_DRAIN_GRACE),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    };
+    if drained {
+        let _ = reader_thread.join();
+    } else {
+        // An orphaned grandchild holds the write end open; detach instead of blocking past timeout.
+        drop(reader_thread);
+    }
+    let snapshot = bytes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    String::from_utf8_lossy(&snapshot).into_owned()
+}
+
 /// Trait abstracting test execution for `workers` and `engine` unit testing.
 pub trait Runner {
     fn is_verbose(&self) -> bool;
     fn run(&self, command: &Command, cwd: &Path, timeout: Option<f64>) -> CommandResult;
+
+    /// Real OS runners override to `true`; test doubles default to `false` so unit tests never spawn Node.
+    fn allows_persistent_sessions(&self) -> bool {
+        false
+    }
 }
 
 /// Real subprocess runner with process-tree timeout killing.
@@ -255,6 +535,10 @@ impl Runner for CommandRunner {
         self.verbose
     }
 
+    fn allows_persistent_sessions(&self) -> bool {
+        true
+    }
+
     fn run(&self, command: &Command, cwd: &Path, timeout: Option<f64>) -> CommandResult {
         if self.verbose {
             eprintln!("+ ({}) {}", cwd.display(), display_command(command));
@@ -267,7 +551,7 @@ impl Runner for CommandRunner {
         );
         prefer_worker_sources(cwd, &mut environment);
 
-        let Ok((mut reader, writer)) = std::io::pipe() else {
+        let Ok((reader, writer)) = std::io::pipe() else {
             return CommandResult {
                 code: 127,
                 timed_out: false,
@@ -284,7 +568,7 @@ impl Runner for CommandRunner {
             };
         };
 
-        let mut proc = build_process_command(command);
+        let mut proc = build_process_command(command, cwd);
         proc.current_dir(cwd)
             .env_clear()
             .envs(environment)
@@ -307,15 +591,9 @@ impl Runner for CommandRunner {
         // Drop parent's pipe write ends by dropping `proc` so EOF arrives once child exits.
         drop(proc);
 
-        let reader_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf);
-            buf
-        });
-
+        let capture = spawn_pipe_capture(reader);
         let (code, timed_out) = wait_with_timeout(&mut child, timeout);
-        let bytes = reader_thread.join().unwrap_or_default();
-        let output = String::from_utf8_lossy(&bytes).into_owned();
+        let output = finish_pipe_capture(capture, &mut child, timed_out);
         CommandResult {
             code,
             timed_out,
@@ -476,6 +754,52 @@ fn go_package(directory: &Path, source: &Path) -> String {
     }
 }
 
+fn default_language_test_plan(root: &Path, source: &Path, language: &str) -> (Command, PathBuf) {
+    match language {
+        "clojure" => {
+            let dir = nearest_marker(source, root, &["deps.edn", "bb.edn"]);
+            (Command::Argv(clojure_command(&dir)), dir)
+        }
+        "java" => {
+            let dir = nearest_marker(source, root, &["pom.xml"]);
+            (
+                Command::Argv(
+                    ["mvn", "-q", "test", "-DexcludeTags=no-mutate"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                dir,
+            )
+        }
+        "go" => {
+            let dir = nearest_marker(source, root, &["go.mod"]);
+            let pkg = go_package(&dir, source);
+            (
+                Command::Argv(vec!["go".into(), "test".into(), "-count=1".into(), pkg]),
+                dir,
+            )
+        }
+        "typescript" | "vue" => {
+            let dir = nearest_marker(source, root, &["package.json"]);
+            (Command::Argv(vec!["npm".into(), "test".into()]), dir)
+        }
+        "rust" => {
+            let dir = nearest_marker(source, root, &["Cargo.toml"]);
+            (Command::Argv(vec!["cargo".into(), "test".into()]), dir)
+        }
+        "python" => {
+            let dir = nearest_marker(
+                source,
+                root,
+                &["pyproject.toml", "pytest.ini", "setup.cfg"],
+            );
+            (Command::Argv(python_command(&dir)), dir)
+        }
+        _ => (Command::Argv(vec!["false".into()]), root.to_path_buf()),
+    }
+}
+
 /// Compute the test command and working directory for a source file.
 ///
 /// Swift projects delegate discovery to `xcode_finder` (`crapper::runners`).
@@ -505,49 +829,7 @@ where
             xcode_destination,
         );
     }
-    match language {
-        "clojure" => {
-            let dir = nearest_marker(source, &root, &["deps.edn", "bb.edn"]);
-            (Command::Argv(clojure_command(&dir)), dir)
-        }
-        "java" => {
-            let dir = nearest_marker(source, &root, &["pom.xml"]);
-            (
-                Command::Argv(
-                    ["mvn", "-q", "test", "-DexcludeTags=no-mutate"]
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
-                ),
-                dir,
-            )
-        }
-        "go" => {
-            let dir = nearest_marker(source, &root, &["go.mod"]);
-            let pkg = go_package(&dir, source);
-            (
-                Command::Argv(vec!["go".into(), "test".into(), "-count=1".into(), pkg]),
-                dir,
-            )
-        }
-        "typescript" => {
-            let dir = nearest_marker(source, &root, &["package.json"]);
-            (Command::Argv(vec!["npm".into(), "test".into()]), dir)
-        }
-        "rust" => {
-            let dir = nearest_marker(source, &root, &["Cargo.toml"]);
-            (Command::Argv(vec!["cargo".into(), "test".into()]), dir)
-        }
-        "python" => {
-            let dir = nearest_marker(
-                source,
-                &root,
-                &["pyproject.toml", "pytest.ini", "setup.cfg"],
-            );
-            (Command::Argv(python_command(&dir)), dir)
-        }
-        _ => (Command::Argv(vec!["false".into()]), root),
-    }
+    default_language_test_plan(&root, source, language)
 }
 
 /// Helper building an `xcodebuild` command once Swift package/project resolution is available.
@@ -759,6 +1041,160 @@ mod tests {
         );
         assert_eq!(ovr, Command::Shell("go test ./...".into()));
         assert_eq!(ovr_dir, resolve_path(&root));
+
+        std::fs::write(sub.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        let (rs_cmd, rs_dir) =
+            test_plan_with(&root, &go_file, "rust", None, None, None, |_, _, _, _| unreachable!());
+        assert_eq!(rs_cmd, Command::Argv(vec!["cargo".into(), "test".into()]));
+        assert_eq!(rs_dir, resolve_path(&sub));
+
+        std::fs::write(sub.join("package.json"), "{}\n").unwrap();
+        let (ts_cmd, _) = test_plan_with(&root, &go_file, "typescript", None, None, None, |_, _, _, _| unreachable!());
+        let (vue_cmd, _) = test_plan_with(&root, &go_file, "vue", None, None, None, |_, _, _, _| unreachable!());
+        assert_eq!(ts_cmd, Command::Argv(vec!["npm".into(), "test".into()]));
+        assert_eq!(vue_cmd, ts_cmd);
+
+        std::fs::write(sub.join("pom.xml"), "<project/>\n").unwrap();
+        let (java_cmd, _) =
+            test_plan_with(&root, &go_file, "java", None, None, None, |_, _, _, _| unreachable!());
+        assert_eq!(
+            java_cmd,
+            Command::Argv(["mvn", "-q", "test", "-DexcludeTags=no-mutate"].into_iter().map(str::to_string).collect())
+        );
+
+        std::fs::write(sub.join("deps.edn"), "{}\n").unwrap();
+        let (clj_cmd, clj_dir) =
+            test_plan_with(&root, &go_file, "clojure", None, None, None, |_, _, _, _| unreachable!());
+        assert_eq!(clj_dir, resolve_path(&sub));
+        assert!(matches!(clj_cmd, Command::Argv(_)));
+
+        std::fs::write(sub.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+        let (py_cmd, py_dir) =
+            test_plan_with(&root, &go_file, "python", None, None, None, |_, _, _, _| unreachable!());
+        assert_eq!(py_dir, resolve_path(&sub));
+        assert!(matches!(py_cmd, Command::Argv(ref v) if v.ends_with(&["pytest".into()])));
+
+        let (swift_cmd, swift_dir) = test_plan_with(
+            &root,
+            &go_file,
+            "swift",
+            None,
+            Some("App"),
+            Some("macOS"),
+            |r, _, s, d| (Command::Shell(format!("{}:{}:{}", r.display(), s.unwrap(), d.unwrap())), r.to_path_buf()),
+        );
+        assert!(matches!(swift_cmd, Command::Shell(ref s) if s.contains(":App:macOS")));
+        assert_eq!(swift_dir, resolve_path(&root));
+
+        let (unk_cmd, unk_dir) =
+            test_plan_with(&root, &go_file, "unknown", None, None, None, |_, _, _, _| unreachable!());
+        assert_eq!(unk_cmd, Command::Argv(vec!["false".into()]));
+        assert_eq!(unk_dir, resolve_path(&root));
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timeout_policy_scales_floors_and_caps() {
+        let default = TimeoutPolicy::default();
+        assert!((default.compute_mutant(0.05) - 2.0).abs() < f64::EPSILON);
+        assert!((default.compute_mutant(3.7) - 37.0).abs() < 1e-9);
+        assert!((default.persistent_boot() - 60.0).abs() < f64::EPSILON);
+
+        let capped = TimeoutPolicy {
+            factor: 10.0,
+            max_seconds: Some(5.0),
+        };
+        assert!((capped.compute_mutant(3.7) - 5.0).abs() < f64::EPSILON);
+        assert!((capped.persistent_boot() - 30.0).abs() < f64::EPSILON);
+
+        let sub_floor_cap = TimeoutPolicy {
+            factor: 10.0,
+            max_seconds: Some(1.0),
+        };
+        assert!((sub_floor_cap.compute_mutant(3.7) - 1.0).abs() < f64::EPSILON);
+
+        let large_cap = TimeoutPolicy {
+            factor: 10.0,
+            max_seconds: Some(25.0),
+        };
+        assert!((large_cap.persistent_boot() - 50.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn which_program_resolves_cwd_relative_and_cmd_shims() {
+        let dir = temp_dir("which_cmd");
+        let bin = dir.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        #[cfg(windows)]
+        {
+            let shim = bin.join("vitest.cmd");
+            std::fs::write(&shim, "@echo off\r\necho shim:%1\r\n").unwrap();
+            assert!(which_program("vitest", &bin).is_none());
+            assert!(which_program(&fallback_python(), &dir).is_some());
+            let resolved = which_program("node_modules\\.bin\\vitest", &dir).unwrap();
+            assert_eq!(resolved, std::path::absolute(&shim).unwrap());
+
+            let res = CommandRunner::new(false).run(
+                &Command::Argv(vec![
+                    "node_modules/.bin/vitest".into(),
+                    "hello".into(),
+                ]),
+                &dir,
+                Some(5.0),
+            );
+            assert_eq!(res.code, 0, "output: {}", res.output);
+            assert!(res.output.contains("shim:hello"), "output: {}", res.output);
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = bin.join("vitest");
+            std::fs::write(&shim, "#!/bin/sh\necho shim:$1\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(which_program("vitest", &bin).is_none());
+            assert!(which_program(&fallback_python(), &dir).is_some());
+            let resolved = which_program("node_modules/.bin/vitest", &dir).unwrap();
+            assert_eq!(resolved, std::path::absolute(&shim).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_runner_does_not_hang_when_escaped_grandchild_holds_pipe_open() {
+        let worker = temp_dir("orphan_pipe");
+        // Double-fork so the middle process exits immediately, leaving a 12s sleeper holding stdout open.
+        let script = "import subprocess, sys; mid = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys; subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(12)\"])']); mid.wait()";
+        let result = CommandRunner::new(false).run(
+            &Command::Argv(vec![fallback_python(), "-c".into(), script.into()]),
+            &worker,
+            None,
+        );
+        assert_eq!(result.code, 0);
+        assert!(
+            result.seconds < 8.0,
+            "pipe capture waited {:.2}s for 12s orphan sleeper instead of detaching",
+            result.seconds
+        );
+        let _ = std::fs::remove_dir_all(&worker);
+    }
+
+    #[test]
+    fn command_runner_does_not_hang_on_timeout_with_escaped_grandchild() {
+        let worker = temp_dir("orphan_pipe_timeout");
+        // Parent sleeps past the 2s timeout while an escaped grandchild keeps stdout open for 12s.
+        let script = "import subprocess, sys, time; mid = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys; subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(12)\"])']); mid.wait(); time.sleep(10)";
+        let result = CommandRunner::new(false).run(
+            &Command::Argv(vec![fallback_python(), "-c".into(), script.into()]),
+            &worker,
+            Some(2.0),
+        );
+        assert!(result.timed_out, "expected command to time out");
+        assert!(
+            result.seconds < 7.0,
+            "timed-out capture waited {:.2}s for 12s orphan sleeper instead of returning after grace period",
+            result.seconds
+        );
+        let _ = std::fs::remove_dir_all(&worker);
     }
 }

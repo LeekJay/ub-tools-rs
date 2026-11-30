@@ -6,7 +6,7 @@ Parity-verified pure Rust rewrites (`#![forbid(unsafe_code)]`) of Uncle Bob's qu
 
 ![Rust Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-dea584?style=flat-square&logo=rust&logoColor=white)
 ![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbidden-2ea44f?style=flat-square)
-![Tests 164 Passing](https://img.shields.io/badge/tests-164_passing-2ea44f?style=flat-square)
+![Tests 177 Passing](https://img.shields.io/badge/tests-177_passing-2ea44f?style=flat-square)
 ![License 0BSD and MIT](https://img.shields.io/badge/license-0BSD_%2F_MIT-0969da?style=flat-square)
 
 [Quick Start](#quick-start) · [Workspace](#workspace) · [Agent Skills](#agent-skills) · [Safeguards](#safeguards) · [Benchmarks](#benchmarks) · [Configuration](#configuration)
@@ -98,7 +98,7 @@ Copy-Item -Recurse skills\ub-mode, skills\ub-quality-gate "$HOME\.claude\skills\
 
 * Parallel file discovery, parsing, and AST extraction via `rayon` with pruned directory traversal (`SKIP_DIRS`, `lcov-report`).
 * Prefix-filtered Jaccard similarity in `dryer` with compact integer token interning, frequency ordering, length-ratio bounds, and two-pointer early-exit intersection.
-* Zero-regex LCOV parsing with basename buckets in `crapper`, plus `RwLock` + `NormalizedIndex` coverage caching, single-pass `.metrics/mutate/*.edn` history indexing, skipped SHA-256 form hashing without prior history, reusable in-memory JS/TS reverse-import graphs, and parallel single-write `run-active` worker overlays with symlinked read-only lockfiles in `mutator`.
+* Zero-regex LCOV parsing with basename buckets in `crapper`, plus `RwLock` + `NormalizedIndex` coverage caching, single-pass `.metrics/mutate/*.edn` history indexing, skipped SHA-256 form hashing without prior history, reusable in-memory JS/TS reverse-import graphs, Vitest / Vite+ (`vp test`) persistent per-worker runners with `ImportGraph` test scoping and automatic subprocess fallback (`--no-persistent-runner`, `--timeout <seconds>`), incremental `.metrics/mutate/*.edn` checkpointing, and parallel single-write `run-active` worker overlays with symlinked read-only lockfiles in `mutator`.
 
 ## Benchmarks
 
@@ -139,6 +139,7 @@ Measured on a static snapshot of a 3,522-file TypeScript monorepo (`src/domain` 
 | `UB_TOOLS_NO_METRICS` | unset | Skip writing `.metrics/crap.edn`, `.metrics/dry.edn`, and `.metrics/mutate/*.edn` when set to `1`, `true`, or `yes` |
 | `UB_TOOLS_CACHE_DIR` | OS cache dir (`%LOCALAPPDATA%\ub-tools-cache` or `~/.cache/ub-tools-cache`) | Override directory storing per-repository `UBC1` incremental cache files |
 | `UB_TOOLS_NO_CACHE` | unset | Disable reading and writing `UBC1` incremental cache files when set to `1`, `true`, or `yes` |
+| `UB_TOOLS_NO_PERSISTENT_RUNNER` | unset | Disable persistent Vitest worker reuse (equivalent to `--no-persistent-runner`) when set to `1`, `true`, or `yes` |
 
 ## License
 
