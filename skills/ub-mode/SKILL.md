@@ -103,6 +103,12 @@ Every time you are asked to make a change follow:
 * The test calls the code the way its user does and checks the result that user would see.
 * If the test would still pass when every function returned nothing, throw it out.
 
+## UB Check (Stage 0)
+
+* Run `ub-check --changed --json` (add `--base <ref>` for committed diffs, or `--only guard --fail-fast` right after an edit round) to block empty error handlers, suppressions, skipped/assertionless/weakened tests, layer violations, new dependency cycles, and breaking local contracts.
+* Run `ub-check --full --json` for a whole-repo audit across all three directions (`guard`, `deps`, `contract`).
+* Run `ub-check init-layers` once to generate a starter `.ub-layers.json` boundary config when enforcing module layers.
+
 ## Crapper
 
 * Run `crapper --changed-functions --json --threshold 10` (add `--base <ref>` for committed branch diffs; implies `--no-metrics` and notes untouched legacy debt on `stderr`). Fall back to `--changed` or target paths for whole-file scans.

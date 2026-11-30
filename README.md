@@ -6,7 +6,7 @@ Parity-verified pure Rust rewrites (`#![forbid(unsafe_code)]`) of Uncle Bob's qu
 
 ![Rust Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-dea584?style=flat-square&logo=rust&logoColor=white)
 ![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbidden-2ea44f?style=flat-square)
-![Tests 189 Passing](https://img.shields.io/badge/tests-189_passing-2ea44f?style=flat-square)
+![Tests 211 Passing](https://img.shields.io/badge/tests-211_passing-2ea44f?style=flat-square)
 ![License 0BSD and MIT](https://img.shields.io/badge/license-0BSD_%2F_MIT-0969da?style=flat-square)
 
 [Quick Start](#quick-start) · [Workspace](#workspace) · [Agent Skills](#agent-skills) · [Safeguards](#safeguards) · [Benchmarks](#benchmarks) · [Configuration](#configuration)
@@ -16,7 +16,7 @@ Parity-verified pure Rust rewrites (`#![forbid(unsafe_code)]`) of Uncle Bob's qu
 ```mermaid
 flowchart LR
     Agent["AI Agents or Terminal"] --> Skills["skills/ub-mode and skills/ub-quality-gate"]
-    Skills --> Tools["crapper, dryer, and mutator"]
+    Skills --> Tools["ub-check, crapper, dryer, and mutator"]
     Agent --> Tools
     Tools --> Runtime["ub-runtime (priority, caps, locks, UBC1 cache)"]
     Runtime --> Outputs["Text reports, v1 JSON stdout, or .metrics/*.edn"]
@@ -31,9 +31,10 @@ cargo test --workspace
 cargo build --release --workspace
 ```
 
-Compiled binaries land under `target/release/` (`crapper`, `dryer`, `mutator`), or you can install them into Cargo's bin directory.
+Compiled binaries land under `target/release/` (`ub-check`, `crapper`, `dryer`, `mutator`), or you can install them into Cargo's bin directory.
 
 ```sh
+cargo install --path crates/ub-check
 cargo install --path crates/crapper
 cargo install --path crates/dryer
 cargo install --path crates/mutator
@@ -42,6 +43,9 @@ cargo install --path crates/mutator
 Run read-only scoped checks from any project root with structured JSON output.
 
 ```sh
+ub-check --changed --json
+ub-check --full --json
+ub-check init-layers
 crapper --no-metrics --json --changed-functions
 dryer --focus-changed --json --threshold 0.8
 mutator --scan --changed-lines --json
@@ -51,6 +55,7 @@ mutator --scan --changed-lines --json
 
 | Crate | Scope and Languages | Output Artifacts | Upstream and PR |
 | --- | --- | --- | --- |
+| [`crates/ub-check`](crates/ub-check) | Stage-0 quality gate (`guard`, `deps`, `contract`) with incremental (`--changed`) and full (`--full`) modes across 8 languages, plus `init-layers` | Text report, `v1` JSON, `.ub-layers.json` | Native workspace crate |
 | [`crates/crapper`](crates/crapper) | Cyclomatic complexity and coverage across 8 languages (Clojure, Java, Go, TypeScript/JS, Vue SFC, Rust, Python, Swift) | `.metrics/crap.edn`, text report, `v1` JSON | [unclebob/crapper](https://github.com/unclebob/crapper) ([PR #50](https://github.com/unclebob/crapper/pull/50)) |
 | [`crates/dryer`](crates/dryer) | Structural code duplication via normalized AST fingerprints across the same 8 languages | `.metrics/dry.edn`, text, EDN, `v1` JSON | [unclebob/dryer](https://github.com/unclebob/dryer) ([PR #31](https://github.com/unclebob/dryer/pull/31)) |
 | [`crates/mutator`](crates/mutator) | Coverage-guided mutation testing across 7 languages (Clojure, Java, Go, TypeScript/JS, Rust, Python, Swift), links `crapper_lib` | `.metrics/mutate/*.edn`, text, `--scan` / mutate `v1` JSON | [unclebob/mutator](https://github.com/unclebob/mutator) ([PR #47](https://github.com/unclebob/mutator/pull/47)) |
@@ -64,8 +69,8 @@ Bundled skills under `skills/` preconfigure AI coding agents to pass `--json`, `
 
 | Skill | Purpose | Default CLI Flags | License |
 | --- | --- | --- | --- |
-| [`skills/ub-mode/`](skills/ub-mode/README.md) | Manual incremental coding discipline (`/ub-mode`, `disable-model-invocation: true`) across `crapper`, `dryer`, and `mutator` | `--changed-functions --json --threshold 10`, `dryer --focus-changed`, `mutator --scan --changed-lines --json`, `--no-metrics` | MIT ([LICENSE](skills/ub-mode/LICENSE)) |
-| [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) | Model-invoked read-only quality verification after scoped code changes (CLI reference in [`references/ub-tools.md`](skills/ub-quality-gate/references/ub-tools.md)) | `crapper --changed-functions --no-metrics --json --threshold 10`, `dryer --focus-changed --threshold 0.8`, `mutator --scan --changed-lines --no-metrics --json` | 0BSD ([LICENSE](LICENSE)) |
+| [`skills/ub-mode/`](skills/ub-mode/README.md) | Manual incremental coding discipline (`/ub-mode`, `disable-model-invocation: true`) across `ub-check`, `crapper`, `dryer`, and `mutator` | `ub-check --changed --json`, `crapper --changed-functions --json --threshold 10`, `dryer --focus-changed`, `mutator --scan --changed-lines --json`, `--no-metrics` | MIT ([LICENSE](skills/ub-mode/LICENSE)) |
+| [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) | Model-invoked read-only quality verification after scoped code changes (CLI reference in [`references/ub-tools.md`](skills/ub-quality-gate/references/ub-tools.md)) | `ub-check --changed --json`, `crapper --changed-functions --no-metrics --json --threshold 10`, `dryer --focus-changed --threshold 0.8`, `mutator --scan --changed-lines --no-metrics --json` | 0BSD ([LICENSE](LICENSE)) |
 
 Install both skills into your agent's skills directory (for example `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.gemini/skills/`, or `~/.grok/skills/`).
 
@@ -111,6 +116,20 @@ Measured on a 3,559-file static TypeScript monorepo snapshot with warm OS page c
 | `crapper` full `src` (`--no-coverage --no-metrics`, 12,861 fns) | 903.0 ms | 1,046.1 ms | 171.9 ms | 5.25x | 1.61 MB |
 | `dryer` full `src` (`--threshold 0.8 --no-metrics`, 4,397 dups) | 1,923.2 ms | 4,488.8 ms | 248.3 ms | 7.75x | 15.00 MB |
 | `mutator --scan` full `src` (`--no-coverage`, 66,259 sites) | 1,862.4 ms | 2,040.1 ms | 306.4 ms | 6.08x | 16.07 MB |
+
+### `ub-check` on `ub-tools-rs` (106 source files, median of 3 runs)
+
+Measured on this repository with an isolated temporary `UB_TOOLS_CACHE_DIR` (`--changed` evaluated against the 17-file working-tree diff).
+
+| Mode / Command | Median elapsed | Cache behavior |
+| --- | ---: | --- |
+| `ub-check --changed --only guard --json` | 968 ms | Zero repo walk, zero cache R/W |
+| `ub-check --changed --json` | 2,134 ms | Batched `git cat-file --batch` + cached `RepoIndex` |
+| `ub-check --full --no-cache --json` | 837 ms | Full AST scan without cache |
+| `ub-check --full --json` (cold cache) | 675 ms | Populates `ub-check-guard` + `ub-check-index` `UBC1` caches |
+| `ub-check --full --json` (warm cache) | 98 ms | 212 hits / 0 misses, zero cache writes |
+
+Note: `--changed` runs `git` subprocesses under Windows default `UB_TOOLS_PRIORITY=below_normal` (dropping to ~322 ms for `--only guard` under `UB_TOOLS_PRIORITY=normal`), whereas `--full` warm cache skips `git` completely.
 
 ### Python baseline vs. Rust CLI
 
