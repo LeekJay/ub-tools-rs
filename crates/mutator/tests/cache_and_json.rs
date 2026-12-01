@@ -753,3 +753,155 @@ fn changed_lines_scan_bypasses_site_cache_on_small_diffs_while_full_scan_caches(
     assert!(scoped_val["summary"]["sites"].as_u64().unwrap() >= 2);
     assert_eq!(fs::read(&cache_file).unwrap(), before);
 }
+
+#[test]
+fn vue_sfc_scan_mutate_lcov_and_test_exclusion_work_end_to_end() {
+    let repo = TempDirGuard::new("mutator_it_vue_e2e");
+    let cache_dir = TempDirGuard::new("mutator_it_vue_cache");
+    let root = &repo.0;
+
+    fs::create_dir_all(root.join("src").join("components")).unwrap();
+    fs::create_dir_all(root.join("coverage")).unwrap();
+
+    let vue_path = root.join("src").join("components").join("Counter.vue");
+    let vue_src = concat!(
+        "<template>\r\n",
+        "  <div>你好 {{ 1 + 2 }}</div>\r\n",
+        "</template>\r\n",
+        "<script>\r\n",
+        "function add(a, b) {\r\n",
+        "  if (a > 0) {\r\n",
+        "    return a + b;\r\n",
+        "  }\r\n",
+        "  return 0;\r\n",
+        "}\r\n",
+        "</script>\r\n",
+        "<style>.c { opacity: 0; }</style>\r\n",
+    );
+    fs::write(&vue_path, vue_src).unwrap();
+    let original_bytes = fs::read(&vue_path).unwrap();
+
+    // `.spec.vue` must be automatically excluded as a test file.
+    fs::write(
+        root.join("src").join("components").join("Counter.spec.vue"),
+        "<script>\nfunction specOnly() { return 1 + 2; }\n</script>\n",
+    )
+    .unwrap();
+
+    // Cover only line 7 (`return a + b;`).
+    fs::write(
+        root.join("coverage").join("lcov.info"),
+        "SF:src/components/Counter.vue\nDA:7,1\nend_of_record\n",
+    )
+    .unwrap();
+
+    let scan_cov = run_mutator(
+        root,
+        &cache_dir.0,
+        &["--scan", "--use-existing-coverage", "--json"],
+        &[],
+    );
+    assert_eq!(
+        scan_cov.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&scan_cov.stderr)
+    );
+    let scan_val: serde_json::Value = serde_json::from_slice(&scan_cov.stdout).unwrap();
+    assert_eq!(scan_val["summary"]["files"], 1);
+    assert_eq!(
+        scan_val["files"][0]["file"],
+        "src/components/Counter.vue"
+    );
+    assert!(scan_val["summary"]["covered"].as_u64().unwrap() >= 1);
+    assert!(scan_val["summary"]["uncovered"].as_u64().unwrap() >= 1);
+    let scan_sites = scan_val["files"][0]["sites"].as_array().unwrap();
+    assert!(
+        scan_sites.iter().all(|s| {
+            let line = s["line"].as_u64().unwrap();
+            (5..=10).contains(&line)
+        }),
+        "expected only <script> sites on lines 5..=10, got: {scan_sites:?}"
+    );
+
+    // Cold and warm `--scan --no-coverage` populate and reuse SiteCache v3 cleanly.
+    let cold_scan = run_mutator(root, &cache_dir.0, &["--scan", "--no-coverage"], &[]);
+    assert_eq!(cold_scan.status.code(), Some(0));
+    let cache_file = single_cache_file(&cache_dir.0);
+    let cache_bytes = fs::read(&cache_file).unwrap();
+    assert!(cache_bytes.starts_with(b"UBC1"));
+    assert_eq!(
+        u32::from_le_bytes(cache_bytes[4..8].try_into().unwrap()),
+        3
+    );
+
+    let warm_scan = run_mutator(root, &cache_dir.0, &["--scan", "--no-coverage"], &[]);
+    assert_eq!(warm_scan.status.code(), Some(0));
+    assert_eq!(warm_scan.stdout, cold_scan.stdout);
+    assert_eq!(fs::read(&cache_file).unwrap(), cache_bytes);
+
+    let node_cmd = "node -e \"const fs=require('fs');const s=fs.readFileSync('src/components/Counter.vue','utf8');const m=s.match(/<script>([\\s\\S]*?)<\\/script>/);const fn=new Function(m[1]+'\\nreturn add(2, 3);');process.exit(fn()===5?0:1);\"";
+
+    // Covered line 7 (`a + b`) is killed -> exit 0, EDN snapshot written, CRLF bytes intact.
+    let killed = run_mutator(
+        root,
+        &cache_dir.0,
+        &[
+            "--use-existing-coverage",
+            "--mutate-all",
+            "--max-workers",
+            "1",
+            "--json",
+            "--test-command",
+            node_cmd,
+            "src/components/Counter.vue",
+        ],
+        &[],
+    );
+    assert_eq!(
+        killed.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    let killed_val: serde_json::Value = serde_json::from_slice(&killed.stdout).unwrap();
+    assert!(killed_val["summary"]["killed"].as_u64().unwrap() >= 1);
+    assert_eq!(killed_val["summary"]["survived"], 0);
+    assert_eq!(fs::read(&vue_path).unwrap(), original_bytes);
+
+    let edn_path = root
+        .join(".metrics")
+        .join("mutate")
+        .join("components.Counter.edn");
+    assert!(edn_path.is_file(), "expected EDN at {}", edn_path.display());
+    let edn_text = fs::read_to_string(&edn_path).unwrap();
+    assert!(edn_text.contains(":namespace \"components.Counter\""));
+    assert!(edn_text.contains(":id \"defn/add\""));
+
+    // Uncovered branches (`a > 0`, `return 0`) under `--no-coverage` survive -> exit 3.
+    let survived = run_mutator(
+        root,
+        &cache_dir.0,
+        &[
+            "--no-coverage",
+            "--mutate-all",
+            "--no-metrics",
+            "--max-workers",
+            "1",
+            "--json",
+            "--test-command",
+            node_cmd,
+            "src/components/Counter.vue",
+        ],
+        &[],
+    );
+    assert_eq!(
+        survived.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&survived.stderr)
+    );
+    let survived_val: serde_json::Value = serde_json::from_slice(&survived.stdout).unwrap();
+    assert!(survived_val["summary"]["survived"].as_u64().unwrap() >= 1);
+    assert_eq!(fs::read(&vue_path).unwrap(), original_bytes);
+}

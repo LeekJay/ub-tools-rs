@@ -243,6 +243,84 @@ test('collectCandidatePaths, invalidateGraphPaths, and resetVitestBeforeRun inva
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+test('resetVitestBeforeRun invalidates all Vue SFC sub-modules across Vite moduleGraphs', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_vue_'));
+  const pkgRoot = path.join(tmp, 'root');
+  const vueRel = 'src/components/Card.vue';
+  const vueAbs = path.join(pkgRoot, 'src', 'components', 'Card.vue');
+  fs.mkdirSync(path.dirname(vueAbs), { recursive: true });
+  fs.writeFileSync(vueAbs, '<template><div/></template><script setup></script>\n');
+
+  const vueKey = toPosix(vueAbs);
+  const invalidatedMods = [];
+  const invalidatedFiles = [];
+  const changedCalls = [];
+
+  const mainMod = { id: vueKey };
+  const scriptMod = { id: `${vueKey}?vue&type=script&setup=true&lang.ts` };
+  const templateMod = { id: `${vueKey}?vue&type=template&id=abc` };
+  const ssrScriptMod = { id: `ssr:${vueKey}?vue&type=script&setup=true&lang.ts` };
+
+  const fakeVitest = {
+    config: { root: pkgRoot },
+    projects: [
+      {
+        vite: {
+          moduleGraph: {
+            getModulesByFile(p) {
+              return p === vueKey ? new Set([mainMod, scriptMod, templateMod]) : null;
+            },
+            invalidateModule(m) {
+              invalidatedMods.push(m.id);
+            },
+            fileToModulesMap: new Map([[vueKey, new Set([mainMod, scriptMod, templateMod])]]),
+          },
+          environments: {
+            ssr: {
+              moduleGraph: {
+                getModulesByFile(p) {
+                  return p === vueKey ? new Set([ssrScriptMod]) : null;
+                },
+                invalidateModule(m) {
+                  invalidatedMods.push(m.id);
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
+    invalidateFile(p) {
+      invalidatedFiles.push(p);
+    },
+    watcher: {
+      changedTests: new Set(),
+      invalidates: new Set(),
+      handleFileChanged(p) {
+        changedCalls.push(p);
+      },
+    },
+    state: {
+      filesMap: new Map(),
+      idMap: new Map(),
+      errorsSet: new Set(),
+      pathsSet: new Set(),
+    },
+  };
+
+  resetVitestBeforeRun(fakeVitest, pkgRoot, vueRel, vueAbs);
+
+  assert.ok(invalidatedMods.includes(mainMod.id));
+  assert.ok(invalidatedMods.includes(scriptMod.id));
+  assert.ok(invalidatedMods.includes(templateMod.id));
+  assert.ok(invalidatedMods.includes(ssrScriptMod.id));
+  assert.ok(invalidatedFiles.includes(vueKey));
+  assert.ok(changedCalls.includes(vueKey));
+  assert.ok(fakeVitest.watcher.invalidates.has(vueKey));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
 test('summarizeRun and promoteFailingSpec handle pass, fail, module errors, and unhandled errors', () => {
   resetDriverState();
   const passSummary = summarizeRun(

@@ -12,7 +12,7 @@ use crate::model::Site;
 use crate::path_util::{resolve_path, to_posix};
 
 /// Binary cache schema version for `mutator` site inventories.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Binary cache schema version for `mutator` JS/TS import specifiers.
 pub const IMPORT_GRAPH_SCHEMA_VERSION: u32 = 1;

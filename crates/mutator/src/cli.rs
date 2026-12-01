@@ -46,7 +46,7 @@ pub fn help_text(skip_dirs: &[&str], test_dirs: &[&str]) -> String {
         "\
 Usage: mutator [options] [path-or-filter ...]
 
-Discover mutation sites in Clojure, Java, Go, TypeScript, Rust, Python, and Swift,
+Discover mutation sites in Clojure, Java, Go, TypeScript, Vue, Rust, Python, and Swift,
 run the project's tests against each one, and write `.metrics/mutate` for
 uml-viewer. Namespaces and function names are the ones crapper writes into
 `.metrics/crap.edn`.
@@ -140,6 +140,7 @@ Coverage, when it is produced, uses the same commands as crapper:
   Java         Maven JaCoCo
   Go           go test ./... -coverprofile=...
   TypeScript   npm run coverage, Vitest, or c8
+  Vue          npm run coverage, Vitest, or c8
   Rust         cargo llvm-cov or cargo tarpaulin
   Python       coverage.py LCOV
   Swift        swift test --enable-code-coverage, then llvm-cov JSON;
@@ -1484,6 +1485,7 @@ mod tests {
         let help = help_text(FALLBACK_SKIP_DIRS, FALLBACK_TEST_DIRS);
         assert_eq!(parse_args_with_help(&s(&["--help"]), &help).exit_code, 0);
         assert!(help.contains("uml-viewer"));
+        assert!(help.contains("Vue"));
         assert!(help.contains("__pycache__"));
         assert!(help.contains("testdata"));
         assert!(help.contains("--json"));

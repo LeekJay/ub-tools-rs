@@ -1,4 +1,4 @@
-//! Find mutation sites using tree-sitter across Clojure, Java, Go, TypeScript/JS, Rust, Python, and Swift.
+//! Find mutation sites using tree-sitter across Clojure, Java, Go, TypeScript/JS, Vue, Rust, Python, and Swift.
 
 use tree_sitter::{Language, Node, Parser};
 
@@ -494,10 +494,28 @@ fn visit<'tree>(root: Node<'tree>, data: &[u8], language: &str, found: &mut Vec<
     }
 }
 
+fn discover_vue_raw(source: &str) -> Result<Vec<RawSite>, String> {
+    let (data, blocks) = crapper_lib::languages::vue::extract_script_blocks(source);
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for block in blocks {
+        let Ok(tree) =
+            crapper_lib::languages::treesitter::parse_range(&data, block.grammar, block.span)
+        else {
+            continue;
+        };
+        visit(tree.root_node(), &data, "typescript", &mut found);
+    }
+    found.sort_by_key(|site| (site.line, site.start, site.end));
+    Ok(found)
+}
+
 /// Discover mutation sites in source order with UTF-8 byte offsets.
 pub fn discover_raw(source: &str, language: &str, path: &str) -> Result<Vec<RawSite>, String> {
     if language == "vue" {
-        return Ok(Vec::new());
+        return discover_vue_raw(source);
     }
     let grammar = grammar_for(language, path);
     let Some(lang) = ts_language(&grammar) else {
@@ -621,5 +639,91 @@ mod tests {
         let plus = sites.iter().find(|s| s.original == "+").unwrap();
         assert_eq!(plus.line, 2);
         assert_eq!(plus.anchor_line, 2);
+    }
+
+    #[test]
+    fn vue_discovers_script_sites_with_exact_lines_offsets_and_skips_template_style_types() {
+        let vue_crlf = concat!(
+            "<template>\r\n",
+            "  <!-- 你好 -->\r\n",
+            "  <div v-if=\"a > 0 && !b\">你好 {{ a + 1 }}</div>\r\n",
+            "</template>\r\n",
+            "\r\n",
+            "<script setup lang=\"ts\">\r\n",
+            "type Props = { on: true };\r\n",
+            "const props = defineProps<{ limit: 0 | 1 }>();\r\n",
+            "const label = \"你好\";\r\n",
+            "function check(a: number, b?: { x: number } | null): boolean {\r\n",
+            "  if (a > 0 && !props.limit) {\r\n",
+            "    return (b?.x ?? 0) + 1 === 1 ? true : false;\r\n",
+            "  }\r\n",
+            "  return false;\r\n",
+            "}\r\n",
+            "</script>\r\n",
+            "\r\n",
+            "<style scoped>\r\n",
+            ".card { opacity: 0; z-index: 1; }\r\n",
+            "</style>\r\n",
+        );
+        let sites = discover_raw(vue_crlf, "vue", "src/components/Card.vue").unwrap();
+        assert!(!sites.is_empty());
+        assert!(
+            sites.iter().all(|s| (10..=15).contains(&s.line)),
+            "expected sites only inside check() on lines 10..=15 (skipping template/style/TS types), got: {sites:?}"
+        );
+        for s in &sites {
+            assert_eq!(&vue_crlf[s.start..s.end], s.original);
+            let expected_line = vue_crlf[..s.start].matches('\n').count() + 1;
+            assert_eq!(s.line, expected_line, "line mismatch for {s:?}");
+        }
+        let vue_pairs = pairs(&sites);
+        assert!(vue_pairs.contains(&(">", ">=")));
+        assert!(vue_pairs.contains(&("&&", "||")));
+        assert!(vue_pairs.contains(&("!", "")));
+        assert!(vue_pairs.contains(&("?.", ".")));
+        assert!(vue_pairs.contains(&("??", "||")));
+        assert!(vue_pairs.contains(&("+", "-")));
+        assert!(vue_pairs.contains(&("===", "!==")));
+        assert!(vue_pairs.contains(&("true", "false")));
+        assert!(vue_pairs.contains(&("false", "true")));
+        assert!(vue_pairs.contains(&("0", "1")));
+        assert!(vue_pairs.contains(&("1", "0")));
+    }
+
+    #[test]
+    fn vue_dual_scripts_are_sorted_and_empty_or_external_scripts_return_empty() {
+        let dual = concat!(
+            "<script lang=\"ts\">\n",
+            "export function first(x: number): number { return x + 1; }\n",
+            "</script>\n",
+            "<script setup lang=\"tsx\">\n",
+            "const second = (y: number) => <div>{y > 0}</div>;\n",
+            "</script>\n",
+        );
+        let sites = discover_raw(dual, "vue", "src/Dual.vue").unwrap();
+        let pairs_found = pairs(&sites);
+        assert!(pairs_found.contains(&("+", "-")));
+        assert!(pairs_found.contains(&(">", ">=")));
+        for s in &sites {
+            assert_eq!(&dual[s.start..s.end], s.original);
+        }
+        let keys: Vec<(usize, usize, usize)> =
+            sites.iter().map(|s| (s.line, s.start, s.end)).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+
+        for empty_case in [
+            "<template><div v-if=\"a > 0\">{{ 1 + 0 }}</div></template>\n",
+            "<script>   \n\t </script>\n",
+            "<script src=\"./ext.ts\"></script>\n",
+            "<script lang=\"coffee\">x = 1 + 0</script>\n",
+        ] {
+            let found = discover_raw(empty_case, "vue", "src/Empty.vue").unwrap();
+            assert!(
+                found.is_empty(),
+                "expected no sites for {empty_case:?}, got {found:?}"
+            );
+        }
     }
 }

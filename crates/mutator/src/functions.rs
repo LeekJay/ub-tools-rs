@@ -107,7 +107,7 @@ pub fn is_private(language: &str, name: &str, source: &str, start: usize, end: u
         "go" => name.chars().next().is_some_and(|c| c.is_lowercase()),
         "python" => python_private(name),
         "rust" => !RUST_PUB_RE.is_match(&hdr),
-        "typescript" => name.starts_with('#') || TS_PRIVATE_RE.is_match(&hdr),
+        "typescript" | "vue" => name.starts_with('#') || TS_PRIVATE_RE.is_match(&hdr),
         "swift" => SWIFT_PRIVATE_RE.is_match(&hdr),
         _ => false,
     }
@@ -331,6 +331,9 @@ mod tests {
             1,
             1
         ));
+        assert!(is_private("vue", "#hide", "#hide() {}\n", 1, 1));
+        assert!(is_private("vue", "hide", "private hide() {}\n", 1, 1));
+        assert!(!is_private("vue", "open", "function open() {}\n", 1, 1));
         assert!(!is_private("cobol", "place", "PLACE.\n", 1, 1));
 
         let source = "def place(x):\n    return x > 0\n";
@@ -403,6 +406,106 @@ mod tests {
                 .iter()
                 .any(|s| s.namespace == "Demo.Box" && s.form_id == "defn/open")
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sites_in_file_handles_vue_sfc_composition_options_and_private_methods() {
+        let root = std::env::temp_dir().join(format!("mutator_vue_fns_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src").join("demo")).unwrap();
+
+        let comp_src = concat!(
+            "<template>\r\n",
+            "  <p>你好 {{ doubled }}</p>\r\n",
+            "</template>\r\n",
+            "<script setup lang=\"ts\">\r\n",
+            "const count = ref(0);\r\n",
+            "const doubled = computed(() => count.value + 1);\r\n",
+            "watch(count, (next) => { if (next > 0) { count.value = 1; } });\r\n",
+            "onMounted(() => { if (!count.value) { count.value = 1; } });\r\n",
+            "function reset(flag: boolean): number {\r\n",
+            "  return flag ? 0 : 1;\r\n",
+            "}\r\n",
+            "</script>\r\n",
+            "<style>.x { opacity: 0; }</style>\r\n",
+        );
+        let comp_path = root.join("src").join("demo").join("Card.vue");
+        std::fs::write(&comp_path, comp_src).unwrap();
+        let comp_sites = sites_in_file(comp_src, &comp_path, &root, "src/demo/Card.vue");
+        assert!(!comp_sites.is_empty());
+        assert!(
+            comp_sites.iter().all(|s| s.namespace == "demo.Card"),
+            "unexpected namespaces: {comp_sites:?}"
+        );
+        assert!(
+            comp_sites.iter().all(|s| s.line != 5),
+            "top-level ref(0) outside functions must not be attributed: {comp_sites:?}"
+        );
+        let comp_forms: HashSet<(&str, &str)> = comp_sites
+            .iter()
+            .map(|s| (s.form_id.as_str(), s.original.as_str()))
+            .collect();
+        assert!(comp_forms.contains(&("defn/doubled", "+")));
+        assert!(comp_forms.contains(&("defn/watch(count)", ">")));
+        assert!(comp_forms.contains(&("defn/onMounted", "!")));
+        assert!(comp_forms.contains(&("defn/reset", "0")));
+
+        let plus_site = comp_sites
+            .iter()
+            .find(|s| s.form_id == "defn/doubled" && s.original == "+")
+            .unwrap();
+        let mutated_bytes = crate::workers::apply_site_bytes(
+            comp_src.as_bytes(),
+            plus_site.start,
+            plus_site.end,
+            &plus_site.mutant,
+        )
+        .unwrap();
+        let mutated_text = String::from_utf8(mutated_bytes).unwrap();
+        assert!(mutated_text.contains("<p>你好 {{ doubled }}</p>\r\n"));
+        assert!(mutated_text.contains("const doubled = computed(() => count.value - 1);\r\n"));
+        assert!(mutated_text.contains("<style>.x { opacity: 0; }</style>\r\n"));
+
+        let opts_src = concat!(
+            "<script>\n",
+            "export default {\n",
+            "  computed: {\n",
+            "    total() { return this.a + this.b; },\n",
+            "  },\n",
+            "  methods: {\n",
+            "    inc(x) { return x + 1; },\n",
+            "  },\n",
+            "};\n",
+            "</script>\n",
+        );
+        let opts_path = root.join("src").join("demo").join("Legacy.vue");
+        std::fs::write(&opts_path, opts_src).unwrap();
+        let opts_sites = sites_in_file(opts_src, &opts_path, &root, "src/demo/Legacy.vue");
+        let opts_forms: HashSet<(&str, &str)> = opts_sites
+            .iter()
+            .map(|s| (s.form_id.as_str(), s.original.as_str()))
+            .collect();
+        assert!(opts_forms.contains(&("defn/total", "+")));
+        assert!(opts_forms.contains(&("defn/inc", "+")));
+
+        let cls_src = concat!(
+            "<script lang=\"ts\">\n",
+            "class Helper {\n",
+            "  private secret(x: number): boolean { return x > 0; }\n",
+            "  open(x: number): number { return x + 1; }\n",
+            "}\n",
+            "</script>\n",
+        );
+        let cls_path = root.join("src").join("demo").join("Helper.vue");
+        std::fs::write(&cls_path, cls_src).unwrap();
+        let cls_sites = sites_in_file(cls_src, &cls_path, &root, "src/demo/Helper.vue");
+        let cls_forms: HashSet<(&str, &str)> = cls_sites
+            .iter()
+            .map(|s| (s.form_id.as_str(), s.original.as_str()))
+            .collect();
+        assert!(cls_forms.contains(&("defn-/secret", ">")));
+        assert!(cls_forms.contains(&("defn/open", "+")));
 
         let _ = std::fs::remove_dir_all(&root);
     }
