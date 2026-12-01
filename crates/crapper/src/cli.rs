@@ -281,6 +281,13 @@ pub fn parse_args(args: &[String]) -> Options {
         );
     }
 
+    if options.no_coverage && options.use_existing_coverage {
+        return help_error(
+            "--no-coverage cannot be combined with --use-existing-coverage",
+            &help,
+        );
+    }
+
     options.no_metrics = options.no_metrics || ub_runtime::env_no_metrics();
     if options.changed_functions {
         options.no_metrics = true;
@@ -551,7 +558,7 @@ fn threshold_status(options: &Options, entries: &[Entry], err: &mut dyn Write) -
             let max_cc = entries.iter().map(|e| e.complexity).max().unwrap_or(0);
             let _ = writeln!(
                 err,
-                "[crapper] INFO (exit 0): {total} {word} analyzed without coverage (CRAP=N/A; max CC={max_cc})."
+                "[crapper] INFO (exit 0): {total} {word} analyzed without coverage (CRAP=N/A; max CC={max_cc}). Use --use-existing-coverage to read on-disk reports."
             );
         }
         return 0;
@@ -587,7 +594,7 @@ fn threshold_status(options: &Options, entries: &[Entry], err: &mut dyn Write) -
         let word = fn_word(total);
         let _ = writeln!(
             err,
-            "[crapper] WARN (exit 0): {total} {word} analyzed without coverage (CRAP=N/A; --threshold {threshold:.1} not evaluated)."
+            "[crapper] WARN (exit 0): {total} {word} analyzed without coverage (CRAP=N/A; --threshold {threshold:.1} not evaluated). Use --use-existing-coverage to read on-disk reports."
         );
     } else {
         let _ = writeln!(
@@ -763,13 +770,11 @@ mod tests {
         threshold: &str,
     ) -> (i32, String, String) {
         let root_str = dir.0.to_string_lossy().into_owned();
-        let mut args = vec![
-            "--root".to_string(),
-            root_str,
-            "--use-existing-coverage".to_string(),
-            "--threshold".to_string(),
-            threshold.to_string(),
-        ];
+        let mut args = vec!["--root".to_string(), root_str];
+        if !extra_args.contains(&"--no-coverage") {
+            args.push("--use-existing-coverage".to_string());
+        }
+        args.extend(["--threshold".to_string(), threshold.to_string()]);
         args.extend(extra_args.iter().map(|s| (*s).to_string()));
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -1431,5 +1436,64 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn no_coverage_conflicts_with_use_existing_coverage_and_hints_in_stderr() {
+        let parsed = parse_args(&[
+            "--no-coverage".to_string(),
+            "--use-existing-coverage".to_string(),
+        ]);
+        assert_eq!(parsed.action, "help");
+        assert_eq!(parsed.exit_code, 1);
+        assert!(
+            parsed
+                .message
+                .contains("--no-coverage cannot be combined with --use-existing-coverage")
+        );
+
+        let dir = TestDir::new("no-cov-conflict");
+        create_branchy_fixture(&dir);
+        let root_str = dir.0.to_string_lossy().into_owned();
+        let run_args = |extra: &[&str]| -> (i32, String, String) {
+            let mut args = vec!["--root".to_string(), root_str.clone()];
+            args.extend(extra.iter().map(|s| (*s).to_string()));
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_with_io(&args, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+            )
+        };
+
+        let (conflict_code, conflict_out, conflict_err) =
+            run_args(&["--no-coverage", "--use-existing-coverage", "--no-metrics"]);
+        assert_eq!(conflict_code, 1);
+        assert!(conflict_out.is_empty());
+        assert!(
+            conflict_err.contains("--no-coverage cannot be combined with --use-existing-coverage")
+        );
+        assert!(conflict_err.contains("Usage: crapper"));
+
+        let (info_code, info_out, info_err) = run_args(&["--no-coverage", "--no-metrics"]);
+        assert_eq!(info_code, 0);
+        assert!(info_out.contains("N/A"));
+        assert!(info_err.contains("[crapper] INFO (exit 0):"));
+        assert!(info_err.contains("Use --use-existing-coverage to read on-disk reports."));
+
+        let (warn_code, _, warn_err) =
+            run_args(&["--no-coverage", "--no-metrics", "--threshold", "10.0"]);
+        assert_eq!(warn_code, 0);
+        assert!(warn_err.contains("[crapper] WARN (exit 0):"));
+        assert!(warn_err.contains("not evaluated"));
+        assert!(warn_err.contains("Use --use-existing-coverage to read on-disk reports."));
+
+        let (existing_code, existing_out, existing_err) =
+            run_args(&["--use-existing-coverage", "--no-metrics"]);
+        assert_eq!(existing_code, 0);
+        assert!(!existing_out.contains("N/A"));
+        assert!(!existing_err.contains("Use --use-existing-coverage to read on-disk reports."));
     }
 }
