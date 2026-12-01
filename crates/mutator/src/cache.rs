@@ -74,21 +74,90 @@ fn encode_site(enc: &mut CacheEncoder, site: &Site) {
     enc.write_usize(site.anchor_line);
 }
 
+fn decode_site_identity(dec: &mut CacheDecoder<'_>) -> Option<(String, String, String, String)> {
+    Some((
+        dec.read_str()?.to_string(),
+        dec.read_str()?.to_string(),
+        dec.read_str()?.to_string(),
+        dec.read_str()?.to_string(),
+    ))
+}
+
+fn decode_site_span(dec: &mut CacheDecoder<'_>) -> Option<(usize, usize, usize)> {
+    Some((dec.read_usize()?, dec.read_usize()?, dec.read_usize()?))
+}
+
 fn decode_site(dec: &mut CacheDecoder<'_>) -> Option<Site> {
+    let (file, namespace, form_id, name) = decode_site_identity(dec)?;
+    let (line, start, end) = decode_site_span(dec)?;
     Some(Site {
-        file: dec.read_str()?.to_string(),
-        namespace: dec.read_str()?.to_string(),
-        form_id: dec.read_str()?.to_string(),
-        name: dec.read_str()?.to_string(),
-        line: dec.read_usize()?,
-        start: dec.read_usize()?,
-        end: dec.read_usize()?,
+        file,
+        namespace,
+        form_id,
+        name,
+        line,
+        start,
+        end,
         original: dec.read_str()?.to_string(),
         mutant: dec.read_str()?.to_string(),
         category: dec.read_str()?.to_string(),
         mutation_id: dec.read_raw_str()?.to_string(),
         anchor_line: dec.read_usize()?,
     })
+}
+
+trait CacheCodec: Sized {
+    type Value;
+    const VERSION: u32;
+    fn decode_entry(dec: &mut CacheDecoder<'_>) -> Option<(String, Self::Value)>;
+    fn from_map(entries: HashMap<String, Self::Value>) -> Self;
+}
+
+fn decode_blob<C: CacheCodec>(data: &[u8]) -> Option<C> {
+    let mut dec = CacheDecoder::new(data, C::VERSION)?;
+    let count = dec.read_usize()?;
+    if count > MAX_CACHED_FILES {
+        return None;
+    }
+    let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC));
+    for _ in 0..count {
+        let (key, val) = C::decode_entry(&mut dec)?;
+        entries.insert(key, val);
+    }
+    if !dec.is_eof() {
+        return None;
+    }
+    Some(C::from_map(entries))
+}
+
+impl CacheCodec for SiteCache {
+    type Value = CachedSites;
+    const VERSION: u32 = SCHEMA_VERSION;
+
+    fn decode_entry(dec: &mut CacheDecoder<'_>) -> Option<(String, CachedSites)> {
+        let canonical_key = dec.read_str()?.to_string();
+        let stamp = dec.read_stamp()?;
+        let file_key = dec.read_str()?.to_string();
+        let language = dec.read_str()?.to_string();
+        let site_count = dec.read_usize()?;
+        let mut sites = Vec::with_capacity(site_count.min(MAX_PREALLOC));
+        for _ in 0..site_count {
+            sites.push(decode_site(dec)?);
+        }
+        Some((
+            canonical_key,
+            CachedSites {
+                stamp,
+                file_key,
+                language,
+                sites,
+            },
+        ))
+    }
+
+    fn from_map(entries: HashMap<String, CachedSites>) -> Self {
+        Self { entries }
+    }
 }
 
 impl SiteCache {
@@ -142,36 +211,7 @@ impl SiteCache {
 
     /// Decode a `UBC1` binary blob, validating schema version, bounds, and `is_eof()`.
     pub fn decode(data: &[u8]) -> Option<Self> {
-        let mut dec = CacheDecoder::new(data, SCHEMA_VERSION)?;
-        let count = dec.read_usize()?;
-        if count > MAX_CACHED_FILES {
-            return None;
-        }
-        let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC));
-        for _ in 0..count {
-            let canonical_key = dec.read_str()?.to_string();
-            let stamp = dec.read_stamp()?;
-            let file_key = dec.read_str()?.to_string();
-            let language = dec.read_str()?.to_string();
-            let site_count = dec.read_usize()?;
-            let mut sites = Vec::with_capacity(site_count.min(MAX_PREALLOC));
-            for _ in 0..site_count {
-                sites.push(decode_site(&mut dec)?);
-            }
-            entries.insert(
-                canonical_key,
-                CachedSites {
-                    stamp,
-                    file_key,
-                    language,
-                    sites,
-                },
-            );
-        }
-        if !dec.is_eof() {
-            return None;
-        }
-        Some(Self { entries })
+        decode_blob(data)
     }
 
     /// Encode all cached entries deterministically with interned strings.
@@ -261,6 +301,26 @@ pub struct ImportGraphCache {
     entries: HashMap<String, CachedImports>,
 }
 
+impl CacheCodec for ImportGraphCache {
+    type Value = CachedImports;
+    const VERSION: u32 = IMPORT_GRAPH_SCHEMA_VERSION;
+
+    fn decode_entry(dec: &mut CacheDecoder<'_>) -> Option<(String, CachedImports)> {
+        let rel = dec.read_str()?.to_string();
+        let stamp = dec.read_stamp()?;
+        let spec_count = dec.read_usize()?;
+        let mut specifiers = Vec::with_capacity(spec_count.min(MAX_PREALLOC));
+        for _ in 0..spec_count {
+            specifiers.push(dec.read_str()?.to_string());
+        }
+        Some((rel, CachedImports { stamp, specifiers }))
+    }
+
+    fn from_map(entries: HashMap<String, CachedImports>) -> Self {
+        Self::from_entries(entries)
+    }
+}
+
 impl ImportGraphCache {
     /// Create an empty import graph cache.
     pub fn new() -> Self {
@@ -321,26 +381,7 @@ impl ImportGraphCache {
 
     /// Decode a `UBC1` binary import-graph blob, validating schema version, bounds, and `is_eof()`.
     pub fn decode(data: &[u8]) -> Option<Self> {
-        let mut dec = CacheDecoder::new(data, IMPORT_GRAPH_SCHEMA_VERSION)?;
-        let count = dec.read_usize()?;
-        if count > MAX_CACHED_FILES {
-            return None;
-        }
-        let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC));
-        for _ in 0..count {
-            let rel = dec.read_str()?.to_string();
-            let stamp = dec.read_stamp()?;
-            let spec_count = dec.read_usize()?;
-            let mut specifiers = Vec::with_capacity(spec_count.min(MAX_PREALLOC));
-            for _ in 0..spec_count {
-                specifiers.push(dec.read_str()?.to_string());
-            }
-            entries.insert(rel, CachedImports { stamp, specifiers });
-        }
-        if !dec.is_eof() {
-            return None;
-        }
-        Some(Self { entries })
+        decode_blob(data)
     }
 
     /// Encode all cached import-specifier entries deterministically.

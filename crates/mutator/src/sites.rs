@@ -95,20 +95,28 @@ pub fn grammar_for(language: &str, path: &str) -> String {
     language.to_string()
 }
 
+type GrammarLoader = fn() -> Language;
+
+const GRAMMARS: &[(&str, GrammarLoader)] = &[
+    ("python", || tree_sitter_python::LANGUAGE.into()),
+    (
+        "typescript",
+        || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    ),
+    ("tsx", || tree_sitter_typescript::LANGUAGE_TSX.into()),
+    ("javascript", || tree_sitter_javascript::LANGUAGE.into()),
+    ("java", || tree_sitter_java::LANGUAGE.into()),
+    ("go", || tree_sitter_go::LANGUAGE.into()),
+    ("rust", || tree_sitter_rust::LANGUAGE.into()),
+    ("clojure", || tree_sitter_clojure_orchard::LANGUAGE.into()),
+    ("swift", || tree_sitter_swift::LANGUAGE.into()),
+];
+
 fn ts_language(grammar: &str) -> Option<Language> {
-    let lang: Language = match grammar {
-        "python" => tree_sitter_python::LANGUAGE.into(),
-        "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        "javascript" => tree_sitter_javascript::LANGUAGE.into(),
-        "java" => tree_sitter_java::LANGUAGE.into(),
-        "go" => tree_sitter_go::LANGUAGE.into(),
-        "rust" => tree_sitter_rust::LANGUAGE.into(),
-        "clojure" => tree_sitter_clojure_orchard::LANGUAGE.into(),
-        "swift" => tree_sitter_swift::LANGUAGE.into(),
-        _ => return None,
-    };
-    Some(lang)
+    GRAMMARS
+        .iter()
+        .find(|&&(name, _)| name == grammar)
+        .map(|&(_, loader)| loader())
 }
 
 fn node_text<'a>(data: &'a [u8], node: Node<'_>) -> &'a str {
@@ -125,6 +133,26 @@ fn category(token: &str) -> &'static str {
     }
 }
 
+const BINARY_MUTANTS: &[(&str, &str)] = &[
+    ("+", "-"),
+    ("-", "+"),
+    ("*", "/"),
+    ("/", "*"),
+    (">", ">="),
+    (">=", ">"),
+    ("<", "<="),
+    ("<=", "<"),
+    ("==", "!="),
+    ("!=", "=="),
+    ("===", "!=="),
+    ("!==", "==="),
+    ("&&", "||"),
+    ("||", "&&"),
+    ("??", "||"),
+    ("and", "or"),
+    ("or", "and"),
+];
+
 fn binary_mutant(language: &str, token: &str) -> Option<&'static str> {
     if language == "go" && token == "/" {
         return None;
@@ -132,26 +160,10 @@ fn binary_mutant(language: &str, token: &str) -> Option<&'static str> {
     if token == "??" && !matches!(language, "typescript" | "swift") {
         return None;
     }
-    match token {
-        "+" => Some("-"),
-        "-" => Some("+"),
-        "*" => Some("/"),
-        "/" => Some("*"),
-        ">" => Some(">="),
-        ">=" => Some(">"),
-        "<" => Some("<="),
-        "<=" => Some("<"),
-        "==" => Some("!="),
-        "!=" => Some("=="),
-        "===" => Some("!=="),
-        "!==" => Some("==="),
-        "&&" => Some("||"),
-        "||" => Some("&&"),
-        "??" => Some("||"),
-        "and" => Some("or"),
-        "or" => Some("and"),
-        _ => None,
-    }
+    BINARY_MUTANTS
+        .iter()
+        .find(|&&(orig, _)| orig == token)
+        .map(|&(_, mutant)| mutant)
 }
 
 fn boolean_mutant(token: &str) -> Option<&'static str> {
@@ -164,47 +176,51 @@ fn boolean_mutant(token: &str) -> Option<&'static str> {
     }
 }
 
+const CLOJURE_HEAD_MUTANTS: &[(&str, &str, &str)] = &[
+    ("+", "-", "arithmetic"),
+    ("-", "+", "arithmetic"),
+    ("*", "/", "arithmetic"),
+    ("inc", "dec", "arithmetic"),
+    ("dec", "inc", "arithmetic"),
+    (">", ">=", "comparison"),
+    (">=", ">", "comparison"),
+    ("<", "<=", "comparison"),
+    ("<=", "<", "comparison"),
+    ("=", "not=", "equality"),
+    ("not=", "=", "equality"),
+    ("if", "if-not", "conditional"),
+    ("if-not", "if", "conditional"),
+    ("when", "when-not", "conditional"),
+    ("when-not", "when", "conditional"),
+    ("and", "or", "logical"),
+    ("or", "and", "logical"),
+    ("double", "int", "coercion"),
+    ("int", "double", "coercion"),
+    ("first", "second", "seq"),
+    ("second", "first", "seq"),
+    ("filter", "remove", "seq"),
+    ("remove", "filter", "seq"),
+    ("take", "drop", "seq"),
+    ("drop", "take", "seq"),
+    ("rest", "next", "seq"),
+    ("next", "rest", "seq"),
+    ("every?", "some", "seq"),
+    ("some", "every?", "seq"),
+    ("min", "max", "numeric"),
+    ("max", "min", "numeric"),
+    ("pos?", "neg?", "predicate"),
+    ("neg?", "pos?", "predicate"),
+    ("even?", "odd?", "predicate"),
+    ("odd?", "even?", "predicate"),
+    ("nil?", "some?", "predicate"),
+    ("some?", "nil?", "predicate"),
+];
+
 fn clojure_head_mutant(token: &str) -> Option<(&'static str, &'static str)> {
-    Some(match token {
-        "+" => ("-", "arithmetic"),
-        "-" => ("+", "arithmetic"),
-        "*" => ("/", "arithmetic"),
-        "inc" => ("dec", "arithmetic"),
-        "dec" => ("inc", "arithmetic"),
-        ">" => (">=", "comparison"),
-        ">=" => (">", "comparison"),
-        "<" => ("<=", "comparison"),
-        "<=" => ("<", "comparison"),
-        "=" => ("not=", "equality"),
-        "not=" => ("=", "equality"),
-        "if" => ("if-not", "conditional"),
-        "if-not" => ("if", "conditional"),
-        "when" => ("when-not", "conditional"),
-        "when-not" => ("when", "conditional"),
-        "and" => ("or", "logical"),
-        "or" => ("and", "logical"),
-        "double" => ("int", "coercion"),
-        "int" => ("double", "coercion"),
-        "first" => ("second", "seq"),
-        "second" => ("first", "seq"),
-        "filter" => ("remove", "seq"),
-        "remove" => ("filter", "seq"),
-        "take" => ("drop", "seq"),
-        "drop" => ("take", "seq"),
-        "rest" => ("next", "seq"),
-        "next" => ("rest", "seq"),
-        "every?" => ("some", "seq"),
-        "some" => ("every?", "seq"),
-        "min" => ("max", "numeric"),
-        "max" => ("min", "numeric"),
-        "pos?" => ("neg?", "predicate"),
-        "neg?" => ("pos?", "predicate"),
-        "even?" => ("odd?", "predicate"),
-        "odd?" => ("even?", "predicate"),
-        "nil?" => ("some?", "predicate"),
-        "some?" => ("nil?", "predicate"),
-        _ => return None,
-    })
+    CLOJURE_HEAD_MUTANTS
+        .iter()
+        .find(|&&(orig, _, _)| orig == token)
+        .map(|&(_, mutant, cat)| (mutant, cat))
 }
 
 fn optional_mutant_kinds(parent_kind: &str, grandparent_kind: &str) -> Option<&'static str> {
@@ -281,47 +297,77 @@ fn flip01(text: &str) -> &'static str {
     if text == "0" { "1" } else { "0" }
 }
 
-fn visit_clojure(root: Node<'_>, data: &[u8], found: &mut Vec<RawSite>) {
-    // Pass `is_head` and `skipped` down the stack so `node.parent()` is never called
-    // (avoiding O(depth^2) tree-sitter parent walks on deeply nested forms).
-    let mut stack = vec![(root, false, false)];
-    while let Some((current, is_head, parent_skipped)) = stack.pop() {
-        let skipped = parent_skipped || clojure_node_skipped(current, data);
-        if skipped {
-            continue;
-        }
-        let kind = current.kind();
-        let text = match kind {
-            "sym_lit" | "bool_lit" | "num_lit" => node_text(data, current),
-            _ => "",
-        };
-        if kind == "sym_lit" && is_head {
+fn visit_clojure_node(current: Node<'_>, is_head: bool, data: &[u8], found: &mut Vec<RawSite>) {
+    match current.kind() {
+        "sym_lit" if is_head => {
+            let text = node_text(data, current);
             if let Some((mutant, cat)) = clojure_head_mutant(text) {
                 add_site(found, current, text, mutant, cat, None);
             }
-        } else if kind == "bool_lit" {
+        }
+        "bool_lit" => {
+            let text = node_text(data, current);
             if let Some(mutant) = boolean_mutant(text) {
                 add_site(found, current, text, mutant, "boolean", None);
             }
-        } else if kind == "num_lit" && matches!(text, "0" | "1") {
-            add_site(found, current, text, flip01(text), "constant", None);
         }
+        "num_lit" => {
+            let text = node_text(data, current);
+            if matches!(text, "0" | "1") {
+                add_site(found, current, text, flip01(text), "constant", None);
+            }
+        }
+        _ => {}
+    }
+}
 
-        let is_list = kind == "list_lit";
+fn visit_clojure(root: Node<'_>, data: &[u8], found: &mut Vec<RawSite>) {
+    // Pass `is_head` down the stack so `node.parent()` is never called
+    // (avoiding O(depth^2) tree-sitter parent walks on deeply nested forms).
+    let mut stack = vec![(root, false)];
+    while let Some((current, is_head)) = stack.pop() {
+        if clojure_node_skipped(current, data) {
+            continue;
+        }
+        visit_clojure_node(current, is_head, data, found);
+
+        let is_list = current.kind() == "list_lit";
         let mut cursor = current.walk();
         let children: Vec<_> = current.children(&mut cursor).collect();
-        let first_sym_id = if is_list {
-            children
-                .iter()
-                .find(|c| c.kind() == "sym_lit")
-                .map(Node::id)
-        } else {
-            None
-        };
+        let first_sym_id = is_list
+            .then(|| {
+                children
+                    .iter()
+                    .find(|c| c.kind() == "sym_lit")
+                    .map(Node::id)
+            })
+            .flatten();
         for child in children.into_iter().rev() {
-            let child_is_head = first_sym_id == Some(child.id());
-            stack.push((child, child_is_head, false));
+            stack.push((child, first_sym_id == Some(child.id())));
         }
+    }
+}
+
+fn is_unary_mutant_token(token: &str, parent_kind: &str) -> bool {
+    if UNARY_PARENTS.contains(&parent_kind) {
+        return matches!(token, "!" | "not" | "-");
+    }
+    parent_kind == "comparison_operator" && matches!(token, "!" | "not")
+}
+
+fn visit_leaf_literal(
+    node: Node<'_>,
+    token: &str,
+    anchor_line: Option<usize>,
+    found: &mut Vec<RawSite>,
+) {
+    if matches!(node.kind(), "true" | "false")
+        && let Some(mutant) = boolean_mutant(token)
+    {
+        add_site(found, node, token, mutant, "boolean", anchor_line);
+    }
+    if NUMBERS.contains(&node.kind()) && matches!(token, "0" | "1") {
+        add_site(found, node, token, flip01(token), "constant", anchor_line);
     }
 }
 
@@ -346,22 +392,10 @@ fn visit_leaf(
     {
         add_site(found, node, "?.", mutant, "optional", anchor_line);
     }
-    if matches!(token, "!" | "not")
-        && (UNARY_PARENTS.contains(&parent_kind) || parent_kind == "comparison_operator")
-    {
+    if is_unary_mutant_token(token, parent_kind) {
         add_site(found, node, token, "", "unary", anchor_line);
     }
-    if token == "-" && UNARY_PARENTS.contains(&parent_kind) {
-        add_site(found, node, token, "", "unary", anchor_line);
-    }
-    if matches!(node.kind(), "true" | "false")
-        && let Some(mutant) = boolean_mutant(token)
-    {
-        add_site(found, node, token, mutant, "boolean", anchor_line);
-    }
-    if NUMBERS.contains(&node.kind()) && matches!(token, "0" | "1") {
-        add_site(found, node, token, flip01(token), "constant", anchor_line);
-    }
+    visit_leaf_literal(node, token, anchor_line, found);
 }
 
 fn ends_swift_conditions(node_kind: &str, child_kind: &str) -> bool {
@@ -434,6 +468,34 @@ struct VisitFrame<'tree> {
     in_ts_type: bool,
 }
 
+fn push_visit_children<'tree>(
+    stack: &mut Vec<VisitFrame<'tree>>,
+    frame: &VisitFrame<'tree>,
+    language: &str,
+) {
+    let current = frame.node;
+    let current_kind = current.kind();
+    let next_anchor = if is_statement(language, current_kind) {
+        Some(current.start_position().row + 1)
+    } else {
+        frame.anchor_line
+    };
+    let next_in_type =
+        frame.in_ts_type || (language == "typescript" && TYPE_NODES.contains(&current_kind));
+
+    let mut cursor = current.walk();
+    let children: Vec<_> = current.children(&mut cursor).collect();
+    for child in children.into_iter().rev() {
+        stack.push(VisitFrame {
+            node: child,
+            parent_kind: current_kind,
+            grandparent_kind: frame.parent_kind,
+            anchor_line: next_anchor,
+            in_ts_type: next_in_type,
+        });
+    }
+}
+
 fn visit<'tree>(root: Node<'tree>, data: &[u8], language: &str, found: &mut Vec<RawSite>) {
     // Explicit stack carrying parent kinds, anchor statement line, and TypeScript
     // type-node state so we never call `node.parent()` (which walks from root in tree-sitter C).
@@ -470,27 +532,7 @@ fn visit<'tree>(root: Node<'tree>, data: &[u8], language: &str, found: &mut Vec<
                 add_site(found, current, text, mutant, "boolean", frame.anchor_line);
             }
         }
-
-        let current_kind = current.kind();
-        let next_anchor = if is_statement(language, current_kind) {
-            Some(current.start_position().row + 1)
-        } else {
-            frame.anchor_line
-        };
-        let next_in_type =
-            frame.in_ts_type || (language == "typescript" && TYPE_NODES.contains(&current_kind));
-
-        let mut cursor = current.walk();
-        let children: Vec<_> = current.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(VisitFrame {
-                node: child,
-                parent_kind: current_kind,
-                grandparent_kind: frame.parent_kind,
-                anchor_line: next_anchor,
-                in_ts_type: next_in_type,
-            });
-        }
+        push_visit_children(&mut stack, &frame, language);
     }
 }
 
@@ -560,6 +602,8 @@ mod tests {
         assert_eq!(grammar_for("typescript", "src/app.cjs"), "javascript");
         assert_eq!(grammar_for("typescript", "src/app.jsx"), "javascript");
         assert_eq!(grammar_for("python", "src/app.py"), "python");
+        assert!(ts_language("unknown").is_none());
+        assert_eq!(binary_mutant("python", "??"), None);
 
         let clj = discover_raw(
             "(ns demo.core)\n(defn place [x]\n  (if (> x 0) (+ x 1) 0))\n(defn- hide [] false)\n",

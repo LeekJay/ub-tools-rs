@@ -265,6 +265,37 @@ fn is_python_printable(ch: char) -> bool {
     re.is_match(ch.encode_utf8(&mut buf))
 }
 
+const PYTHON_SIMPLE_ESCAPES: &[(char, &str)] =
+    &[('\\', "\\\\"), ('\t', "\\t"), ('\n', "\\n"), ('\r', "\\r")];
+
+fn push_unicode_escape(out: &mut String, ch: char) {
+    let cp = u32::from(ch);
+    if cp < 0x100 {
+        let _ = write!(out, "\\x{cp:02x}");
+    } else if cp < 0x10000 {
+        let _ = write!(out, "\\u{cp:04x}");
+    } else {
+        let _ = write!(out, "\\U{cp:08x}");
+    }
+}
+
+fn push_python_char(out: &mut String, ch: char, quote: char) {
+    if let Some((_, esc)) = PYTHON_SIMPLE_ESCAPES.iter().find(|&&(c, _)| c == ch) {
+        out.push_str(esc);
+        return;
+    }
+    if ch == quote {
+        out.push('\\');
+        out.push(ch);
+        return;
+    }
+    if is_python_printable(ch) {
+        out.push(ch);
+    } else {
+        push_unicode_escape(out, ch);
+    }
+}
+
 fn python_repr_str(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {
         '"'
@@ -274,27 +305,7 @@ fn python_repr_str(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push(quote);
     for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if is_python_printable(c) => out.push(c),
-            c => {
-                let cp = u32::from(c);
-                if cp < 0x100 {
-                    let _ = write!(out, "\\x{cp:02x}");
-                } else if cp < 0x10000 {
-                    let _ = write!(out, "\\u{cp:04x}");
-                } else {
-                    let _ = write!(out, "\\U{cp:08x}");
-                }
-            }
-        }
+        push_python_char(&mut out, ch, quote);
     }
     out.push(quote);
     out
@@ -729,6 +740,69 @@ struct FileSelection {
     changed_lines: Option<HashMap<String, ChangedLines>>,
 }
 
+fn finalize_selected_files(
+    candidates: Vec<PathBuf>,
+    filters: &[String],
+    root: &Path,
+) -> Vec<PathBuf> {
+    let matched = matching_filters(candidates, filters);
+    let inside = inside_root(matched, root);
+    let mut deduped: Vec<(String, PathBuf)> =
+        inside.into_iter().map(|p| (to_posix(&p), p)).collect();
+    deduped.sort_by(|a, b| a.0.cmp(&b.0));
+    deduped.dedup_by(|a, b| a.0 == b.0);
+    deduped.into_iter().map(|(_, p)| p).collect()
+}
+
+fn matches_explicit_scope(path: &Path, existing: &[PathBuf]) -> bool {
+    existing.is_empty() || existing.iter().any(|e| path == *e || path.starts_with(e))
+}
+
+fn index_changed_lines(
+    files: &[PathBuf],
+    raw_map: &mut HashMap<String, ChangedLines>,
+    root: &Path,
+) -> HashMap<String, ChangedLines> {
+    let mut by_key = HashMap::with_capacity(files.len());
+    for resolved in files {
+        if let Some(lines) = raw_map.remove(&to_posix(resolved))
+            && let Ok(key) = source_key_resolved(resolved, root)
+        {
+            by_key.insert(key, lines);
+        }
+    }
+    by_key
+}
+
+fn resolve_diff_selection<D: DiscoverProvider>(
+    options: &Options,
+    root: &Path,
+    existing: &[PathBuf],
+    filters: &[String],
+    discover: &D,
+) -> Result<FileSelection, GitStatusError> {
+    let scope = ub_runtime::git_changed_lines(root, options.base.as_deref())?;
+    let mut raw_map: HashMap<String, ChangedLines> = HashMap::with_capacity(scope.len());
+    let mut candidates = Vec::with_capacity(scope.len());
+    for (path, lines) in scope {
+        if !is_mutable_source(&path, root, discover) || !matches_explicit_scope(&path, existing) {
+            continue;
+        }
+        if options.changed_lines {
+            raw_map.insert(to_posix(&path), lines);
+        }
+        candidates.push(path);
+    }
+    let files = finalize_selected_files(candidates, filters, root);
+    let changed_lines = options
+        .changed_lines
+        .then(|| index_changed_lines(&files, &mut raw_map, root));
+    Ok(FileSelection {
+        files,
+        changed_lines,
+    })
+}
+
 fn resolve_selection_with<D: DiscoverProvider>(
     options: &Options,
     discover: &D,
@@ -736,56 +810,11 @@ fn resolve_selection_with<D: DiscoverProvider>(
     let root = resolve_path(&options.project_root);
     let (existing, filters) = split_positionals(&root, &options.positionals);
     if options.changed_lines || (options.changed && options.base.is_some()) {
-        let scope = ub_runtime::git_changed_lines(&root, options.base.as_deref())?;
-        let mut raw_map: HashMap<String, ChangedLines> = HashMap::with_capacity(scope.len());
-        let mut candidates = Vec::with_capacity(scope.len());
-        for (path, lines) in scope {
-            if !is_mutable_source(&path, &root, discover) {
-                continue;
-            }
-            if !existing.is_empty() && !existing.iter().any(|e| path == *e || path.starts_with(e)) {
-                continue;
-            }
-            if options.changed_lines {
-                raw_map.insert(to_posix(&path), lines);
-            }
-            candidates.push(path);
-        }
-        let matched = matching_filters(candidates, &filters);
-        let inside = inside_root(matched, &root);
-        let mut deduped: Vec<(String, PathBuf)> =
-            inside.into_iter().map(|p| (to_posix(&p), p)).collect();
-        deduped.sort_by(|a, b| a.0.cmp(&b.0));
-        deduped.dedup_by(|a, b| a.0 == b.0);
-        let files: Vec<PathBuf> = deduped.into_iter().map(|(_, p)| p).collect();
-        let changed_lines = if options.changed_lines {
-            let mut by_key = HashMap::with_capacity(files.len());
-            for resolved in &files {
-                if let Some(lines) = raw_map.remove(&to_posix(resolved))
-                    && let Ok(key) = source_key_resolved(resolved, &root)
-                {
-                    by_key.insert(key, lines);
-                }
-            }
-            Some(by_key)
-        } else {
-            None
-        };
-        return Ok(FileSelection {
-            files,
-            changed_lines,
-        });
+        return resolve_diff_selection(options, &root, &existing, &filters, discover);
     }
-
     let files = choose_files(options, &root, &existing, discover)?;
-    let matched = matching_filters(files, &filters);
-    let inside = inside_root(matched, &root);
-    let mut deduped: Vec<(String, PathBuf)> =
-        inside.into_iter().map(|p| (to_posix(&p), p)).collect();
-    deduped.sort_by(|a, b| a.0.cmp(&b.0));
-    deduped.dedup_by(|a, b| a.0 == b.0);
     Ok(FileSelection {
-        files: deduped.into_iter().map(|(_, p)| p).collect(),
+        files: finalize_selected_files(files, &filters, &root),
         changed_lines: None,
     })
 }
@@ -996,6 +1025,117 @@ fn should_bypass_site_cache(options: &Options, file_count: usize) -> bool {
     options.no_cache || (is_changed_scope && file_count <= SCOPED_CACHE_BYPASS_MAX_FILES)
 }
 
+struct ScanContext<'a, P> {
+    session: &'a CacheSession,
+    options: &'a Options,
+    root: &'a Path,
+    changed_lines: Option<&'a HashMap<String, ChangedLines>>,
+    history_index: &'a HistoryIndex,
+    empty_history: &'a History,
+    provider: &'a P,
+}
+
+fn scan_single_file<'a, P: CliProvider>(
+    ctx: &ScanContext<'a, P>,
+    manifests: &mut ManifestStampCache,
+    path: &Path,
+) -> (FileCacheLookup<'a>, Result<ScanFileData, String>) {
+    let lookup = lookup_file_cache_resolved(ctx.session, manifests, path, ctx.root, ctx.provider);
+    let cov = coverage_for(ctx.options, ctx.root, path, ctx.provider);
+    let history = lookup
+        .file_key
+        .as_deref()
+        .and_then(|key| ctx.history_index.get(key))
+        .unwrap_or(ctx.empty_history);
+    let eff_lines = effective_lines(
+        ctx.options.lines.as_ref(),
+        lookup.file_key.as_deref(),
+        ctx.changed_lines,
+    );
+    let scan_opts = ScanOptions {
+        covered_lines: cov.as_ref(),
+        ignore_coverage: ctx.options.no_coverage,
+        lines: eff_lines.as_deref(),
+        cached_sites: lookup.cached_sites,
+    };
+    let outcome = match lookup.file_key.as_deref() {
+        Some(file_key) => scan_file_resolved_with_history(
+            path,
+            ctx.root,
+            file_key,
+            &scan_opts,
+            history,
+            ctx.provider,
+        ),
+        None => scan_file_cached_with_history(path, ctx.root, &scan_opts, history, ctx.provider),
+    };
+    (lookup, outcome)
+}
+
+fn build_cache_miss(
+    enabled: bool,
+    lookup: FileCacheLookup<'_>,
+    discovered: Option<Vec<Site>>,
+) -> Option<(String, CachedSites)> {
+    if !enabled {
+        return None;
+    }
+    let sites = discovered?;
+    let stamp = lookup.stamp?;
+    let file_key = lookup.file_key?;
+    Some((
+        lookup.canonical_key,
+        CachedSites {
+            stamp,
+            file_key,
+            language: lookup.language.to_string(),
+            sites,
+        },
+    ))
+}
+
+struct ScanCollector {
+    line_scoped: bool,
+    scanned: Vec<ScanFileData>,
+    misses: Vec<(String, CachedSites)>,
+    active_keys: HashSet<String>,
+}
+
+impl ScanCollector {
+    fn new(line_scoped: bool, capacity: usize) -> Self {
+        Self {
+            line_scoped,
+            scanned: Vec::with_capacity(capacity),
+            misses: Vec::new(),
+            active_keys: HashSet::with_capacity(capacity),
+        }
+    }
+
+    fn record_ok(
+        &mut self,
+        session_enabled: bool,
+        lookup: FileCacheLookup<'_>,
+        mut data: ScanFileData,
+    ) {
+        self.active_keys.insert(lookup.canonical_key.clone());
+        let discovered = data.discovered_sites.take();
+        if let Some(entry) = build_cache_miss(session_enabled, lookup, discovered) {
+            self.misses.push(entry);
+        }
+        if !(self.line_scoped && data.sites.is_empty()) {
+            self.scanned.push(data);
+        }
+    }
+}
+
+fn emit_scan_output(json: bool, scanned: &[ScanFileData]) {
+    if json {
+        write_stdout_bytes(format_scan_json(scanned).as_bytes());
+    } else {
+        print_scan_text(scanned);
+    }
+}
+
 fn scan<P: CliProvider + Sync>(
     options: &Options,
     root: &Path,
@@ -1006,78 +1146,38 @@ fn scan<P: CliProvider + Sync>(
     let mut session = CacheSession::open(should_bypass_site_cache(options, files.len()), root);
     let history_index = HistoryIndex::load(root);
     let empty_history = History::default();
+    let ctx = ScanContext {
+        session: &session,
+        options,
+        root,
+        changed_lines,
+        history_index: &history_index,
+        empty_history: &empty_history,
+        provider,
+    };
     let results: Vec<(FileCacheLookup<'_>, Result<ScanFileData, String>)> = files
         .par_iter()
         .map_init(ManifestStampCache::new, |manifests, path| {
-            let lookup = lookup_file_cache_resolved(&session, manifests, path, root, provider);
-            let cov = coverage_for(options, root, path, provider);
-            let history = lookup
-                .file_key
-                .as_deref()
-                .and_then(|key| history_index.get(key))
-                .unwrap_or(&empty_history);
-            let eff_lines = effective_lines(
-                options.lines.as_ref(),
-                lookup.file_key.as_deref(),
-                changed_lines,
-            );
-            let scan_opts = ScanOptions {
-                covered_lines: cov.as_ref(),
-                ignore_coverage: options.no_coverage,
-                lines: eff_lines.as_deref(),
-                cached_sites: lookup.cached_sites,
-            };
-            let outcome = match lookup.file_key.as_deref() {
-                Some(file_key) => scan_file_resolved_with_history(
-                    path, root, file_key, &scan_opts, history, provider,
-                ),
-                None => scan_file_cached_with_history(path, root, &scan_opts, history, provider),
-            };
-            (lookup, outcome)
+            scan_single_file(&ctx, manifests, path)
         })
         .collect();
 
     let line_scoped = options.changed_lines || options.lines.is_some();
-    let mut scanned = Vec::with_capacity(results.len());
-    let mut misses = Vec::new();
-    let mut active_keys = HashSet::with_capacity(files.len());
+    let mut collector = ScanCollector::new(line_scoped, files.len());
     for (lookup, outcome) in results {
-        active_keys.insert(lookup.canonical_key.clone());
         match outcome {
-            Ok(mut data) => {
-                if session.enabled()
-                    && let Some(sites) = data.discovered_sites.take()
-                    && let (Some(st), Some(fk)) = (lookup.stamp, lookup.file_key)
-                {
-                    misses.push((
-                        lookup.canonical_key,
-                        CachedSites {
-                            stamp: st,
-                            file_key: fk,
-                            language: lookup.language.to_string(),
-                            sites,
-                        },
-                    ));
-                }
-                if !(line_scoped && data.sites.is_empty()) {
-                    scanned.push(data);
-                }
-            }
+            Ok(data) => collector.record_ok(session.enabled(), lookup, data),
             Err(err) => {
                 if !options.json {
-                    print_scan_text(&scanned);
+                    print_scan_text(&collector.scanned);
                 }
                 eprintln!("{err}");
                 return 2;
             }
         }
     }
-    session.save_misses(misses, &active_keys);
-    if options.json {
-        write_stdout_bytes(format_scan_json(&scanned).as_bytes());
-    } else {
-        print_scan_text(&scanned);
-    }
+    session.save_misses(collector.misses, &collector.active_keys);
+    emit_scan_output(options.json, &collector.scanned);
     0
 }
 
@@ -1091,6 +1191,64 @@ struct MutateAccumulator {
     executed_survived: usize,
     baseline_failed: bool,
     survived: bool,
+}
+
+fn should_keep_site(
+    site: &Site,
+    status: Option<&str>,
+    line_filter: Option<&HashSet<usize>>,
+) -> bool {
+    let Some(st) = status else {
+        return false;
+    };
+    match line_filter {
+        None => true,
+        Some(lines) => st != "uncovered" || lines.contains(&site.line),
+    }
+}
+
+fn record_result_sites(
+    sites: Vec<Site>,
+    statuses: &HashMap<String, String>,
+    json: bool,
+    line_filter: Option<&HashSet<usize>>,
+    acc_sites: &mut Vec<MutateSite>,
+) {
+    if json {
+        for site in sites {
+            let status = statuses.get(&site.mutation_id).cloned();
+            if should_keep_site(&site, status.as_deref(), line_filter) {
+                acc_sites.push(MutateSite { site, status });
+            }
+        }
+        return;
+    }
+    let filtered_sites: Vec<Site> = if line_filter.is_some() {
+        sites
+            .into_iter()
+            .filter(|site| {
+                let st = statuses.get(&site.mutation_id).map(String::as_str);
+                should_keep_site(site, st, line_filter)
+            })
+            .collect()
+    } else {
+        sites
+    };
+    print!("{}", format_site_log(&filtered_sites, statuses));
+}
+
+fn extend_scoped_forms(
+    forms: Vec<FormResult>,
+    scoped_forms: Option<&HashSet<(String, String)>>,
+    acc_forms: &mut Vec<FormResult>,
+) {
+    let Some(scoped) = scoped_forms else {
+        acc_forms.extend(forms);
+        return;
+    };
+    acc_forms.extend(forms.into_iter().filter(|f| {
+        f.killed > 0 || f.survived > 0 || scoped.contains(&(f.namespace.clone(), f.id.clone()))
+    }));
 }
 
 fn record_result(
@@ -1120,52 +1278,19 @@ fn record_result(
             .map(|site| (site.namespace.clone(), site.form_id.clone()))
             .collect()
     });
-    let keep_site = |site: &Site, status: Option<&str>| -> bool {
-        let Some(st) = status else {
-            return false;
-        };
-        match line_filter {
-            None => true,
-            Some(lines) => st != "uncovered" || lines.contains(&site.line),
-        }
-    };
-    if json {
-        for site in result.sites {
-            let status = result.statuses.get(&site.mutation_id).cloned();
-            if keep_site(&site, status.as_deref()) {
-                acc.sites.push(MutateSite { site, status });
-            }
-        }
-    } else {
-        let filtered_sites: Vec<Site> = if line_filter.is_some() {
-            result
-                .sites
-                .into_iter()
-                .filter(|site| {
-                    let st = result.statuses.get(&site.mutation_id).map(String::as_str);
-                    keep_site(site, st)
-                })
-                .collect()
-        } else {
-            result.sites
-        };
-        print!("{}", format_site_log(&filtered_sites, &result.statuses));
-    }
+    record_result_sites(
+        result.sites,
+        &result.statuses,
+        json,
+        line_filter,
+        &mut acc.sites,
+    );
     if result.forms.iter().any(|f| f.survived > 0) {
         acc.survived = true;
     }
     acc.executed_killed += result.executed_killed;
     acc.executed_survived += result.executed_survived;
-    match scoped_forms {
-        Some(ref scoped) => {
-            acc.forms.extend(result.forms.into_iter().filter(|f| {
-                f.killed > 0
-                    || f.survived > 0
-                    || scoped.contains(&(f.namespace.clone(), f.id.clone()))
-            }));
-        }
-        None => acc.forms.extend(result.forms),
-    }
+    extend_scoped_forms(result.forms, scoped_forms.as_ref(), &mut acc.forms);
     acc.written.extend(result.written);
 }
 
@@ -2172,5 +2297,31 @@ mod tests {
             &changed_opts,
             SCOPED_CACHE_BYPASS_MAX_FILES + 1
         ));
+    }
+
+    #[test]
+    fn python_repr_str_escapes_and_print_help_paths_work() {
+        assert_eq!(python_repr_str("a'b"), "\"a'b\"");
+        assert_eq!(python_repr_str("a'\"b"), "'a\\'\"b'");
+        assert_eq!(python_repr_str("\\\t\n\r"), "'\\\\\\t\\n\\r'");
+        assert_eq!(python_repr_str("\u{a0}"), "'\\xa0'");
+        assert_eq!(python_repr_str("\u{200d}"), "'\\u200d'");
+        assert_eq!(python_repr_str("\u{e0001}"), "'\\U000e0001'");
+
+        let ok_help = Options {
+            action: "help".to_string(),
+            message: "Usage: mutator\n".to_string(),
+            exit_code: 0,
+            ..Default::default()
+        };
+        assert_eq!(print_help(&ok_help), 0);
+
+        let err_help = Options {
+            action: "help".to_string(),
+            message: "bad option".to_string(),
+            exit_code: 1,
+            ..Default::default()
+        };
+        assert_eq!(print_help(&err_help), 1);
     }
 }
