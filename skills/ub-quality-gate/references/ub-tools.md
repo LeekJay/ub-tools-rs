@@ -9,7 +9,7 @@ Confirm all tools are on `PATH` (`command -v ub-check crapper dryer mutator` on 
 | `ub-check` | `.clj .cljc .cljs .bb`, `.java`, `.go`, `.ts .tsx .mts .cts .js .jsx .mjs .cjs`, `.vue`, `.rs`, `.py`, `.swift` | `.d.ts` and build/vendor dirs (includes test files for `guard` and `deps`) |
 | `crapper` | `.clj .cljc .cljs .bb`, `.java`, `.go`, `.ts .tsx .mts .cts .js .jsx .mjs .cjs`, `.vue`, `.rs`, `.py`, `.swift` | `.d.ts`, standard test files, and build/vendor dirs |
 | `dryer` | `.clj .cljc .cljs .cljd .bb`, `.java`, `.go`, `.ts .tsx .mts .cts`, `.vue`, `.rs`, `.py`, `.swift` (not plain `.js .jsx .mjs .cjs`) | `.d.ts`, standard test files, and build/vendor dirs |
-| `mutator` | `.clj .cljc .cljs .bb`, `.java`, `.go`, `.ts .tsx .mts .cts .js .jsx .mjs .cjs`, `.rs`, `.py`, `.swift` (not `.vue`) | `.d.ts`, test paths, and build/vendor dirs |
+| `mutator` | `.clj .cljc .cljs .bb`, `.java`, `.go`, `.ts .tsx .mts .cts .js .jsx .mjs .cjs`, `.vue`, `.rs`, `.py`, `.swift` | `.d.ts`, test paths, and build/vendor dirs |
 
 If a changed file's language is outside a tool's supported list, record that tool as `N/A` with the reason.
 
