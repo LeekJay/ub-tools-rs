@@ -45,6 +45,7 @@ crapper --changed-functions --no-metrics --json --threshold 10
 - Use `--use-existing-coverage` only when up-to-date coverage is already on disk. If `crapper` prints `[crapper] WARN: coverage report is older than ...` on `stderr`, refresh coverage before claiming a verified `PASS`, or record stale coverage in **Limitations** as `INCOMPLETE`.
 - Use `--no-coverage` only if complexity-only scoring is explicitly accepted. It skips on-disk LCOV reports, sets coverage and CRAP to `N/A`, and disables `--threshold` enforcement (exits `0` with `WARN`, never a verified CRAP `PASS`; use `--use-existing-coverage` to reuse existing coverage without rerunning tests, and never combine the two flags).
 - `--changed-functions` implies `--no-metrics` and prints untouched over-threshold legacy counts on `stderr`. To clear touched-package legacy debt, pass the touched package directories (`crapper --no-metrics --json --threshold 10 <dirs...>`) or omit `--changed-functions` for whole-repo audits.
+- Add `--python-wrapping` only to compare with the Python crapper: on TypeScript and JavaScript only parentheses wrap a callback, and `const f = ...` counts only when the value is itself a function. It implies `--no-cache`.
 - **Exit codes.** `0` within threshold (or no `--threshold` / no coverage), `1` usage, git, or I/O error, `2` worst CRAP exceeded `--threshold` (threshold breach, not a crash).
 
 ## `dryer` (structural duplication, default target `< 0.8`)
