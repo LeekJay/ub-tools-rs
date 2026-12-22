@@ -115,16 +115,12 @@ fn is_operator(kind: &str) -> bool {
             | "*="
             | "/="
             | "%="
-            | "**="
             | "&="
             | "|="
             | "^="
             | "<<="
             | ">>="
             | ">>>="
-            | "??="
-            | "||="
-            | "&&="
             | "!"
             | "~"
             | "++"
@@ -170,11 +166,10 @@ fn is_text_symbol(kind: &str) -> bool {
     matches!(kind, "custom_operator" | "value_argument_label")
 }
 
+// Not TypeScript's `template_substitution`: Python dryer reads a template string
+// as one literal, substitutions included.
 fn is_interpolated(kind: &str) -> bool {
-    matches!(
-        kind,
-        "interpolation" | "interpolated_expression" | "template_substitution"
-    )
+    matches!(kind, "interpolation" | "interpolated_expression")
 }
 
 fn is_scoped(kind: &str) -> bool {

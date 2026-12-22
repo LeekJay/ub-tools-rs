@@ -386,6 +386,31 @@ mod tests {
     }
 
     #[test]
+    fn typescript_template_strings_and_operators_match_python() {
+        let score = |left: &str, right: &str| {
+            let body = |statement: &str| {
+                format!(
+                    "function f(o: any, k: any) {{\n  const c = o.get(k);\n  {statement};\n  o.save(c);\n}}\n"
+                )
+            };
+            let (mut entries, _) = entries_in_source("typescript", &body(left), "a.ts", "a.ts");
+            let (other, _) = entries_in_source("typescript", &body(right), "b.ts", "b.ts");
+            entries.extend(other);
+            find_duplicates(&entries, 0.0)[0].score
+        };
+        // One literal, whatever it substitutes.
+        assert_eq!(score("o.log(`id ${k.id}`)", "o.log(\"id\")"), 1.0);
+        // Python dryer's operator set has no `**=`, `??=`, `||=` or `&&=`.
+        for operator in ["**=", "??=", "||=", "&&="] {
+            assert_eq!(
+                score("c.value ??= k", &format!("c.value {operator} k")),
+                1.0
+            );
+            assert!(score("c.value += k", &format!("c.value {operator} k")) < 1.0);
+        }
+    }
+
+    #[test]
     fn swift_labels_operators_ranges_and_deinit_match_rules() {
         let src_a = "func alpha(xs: [Int]) -> Bool {\n    let ys = move(from: xs, to: xs)\n    return xs >= 1 && xs..<2\n}\n";
         let src_b = "func beta(items: [Int]) -> Bool {\n    let kept = move(from: items, to: items)\n    return items >= 9 && items..<8\n}\n";
