@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tree_sitter::Node;
 
@@ -48,6 +49,30 @@ pub(crate) const WRAPPERS: &[&str] = &[
 ];
 
 const WRAPPER_SKIP: &[&str] = &["type_arguments", "comment"];
+
+/// The only wrapper the Python crapper looks through.
+const PYTHON_WRAPPERS: &[&str] = &["parenthesized_expression"];
+
+static PYTHON_WRAPPING: AtomicBool = AtomicBool::new(false);
+
+/// Follow the Python crapper in which TypeScript expressions count as a callback
+/// or an initializer: only parentheses wrap a callback or a route path, and a
+/// variable's initializer must itself be the function. Holds for the process.
+pub fn set_python_wrapping(enabled: bool) {
+    PYTHON_WRAPPING.store(enabled, Ordering::Relaxed);
+}
+
+fn python_wrapping() -> bool {
+    PYTHON_WRAPPING.load(Ordering::Relaxed)
+}
+
+fn script_wrappers() -> &'static [&'static str] {
+    if python_wrapping() {
+        PYTHON_WRAPPERS
+    } else {
+        WRAPPERS
+    }
+}
 
 fn is_nullish(node: Node<'_>) -> bool {
     if node.kind() == "binary_expression" {
@@ -135,13 +160,29 @@ fn unwrapped_child(node: Node<'_>) -> Option<Node<'_>> {
         .find(|c| c.is_named() && !WRAPPER_SKIP.contains(&c.kind()))
 }
 
+/// The Python crapper takes the first child inside the parentheses, a comment
+/// included.
+fn python_unwrapped_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find(|c| !matches!(c.kind(), "(" | ")"))
+}
+
 pub(crate) fn unwrap_expression(node: Option<Node<'_>>) -> Option<Node<'_>> {
+    unwrap_through(node, WRAPPERS)
+}
+
+fn unwrap_through<'a>(node: Option<Node<'a>>, wrappers: &[&str]) -> Option<Node<'a>> {
     let mut current = node;
     while let Some(cur) = current {
-        if !WRAPPERS.contains(&cur.kind()) {
+        if !wrappers.contains(&cur.kind()) {
             break;
         }
-        current = unwrapped_child(cur);
+        current = if wrappers == PYTHON_WRAPPERS {
+            python_unwrapped_child(cur)
+        } else {
+            unwrapped_child(cur)
+        };
     }
     current
 }
@@ -194,7 +235,7 @@ fn string_argument(data: &[u8], call: Node<'_>) -> Option<String> {
     let arguments = child_of_type(call, &["arguments"])?;
     let mut cursor = arguments.walk();
     for child in arguments.children(&mut cursor) {
-        let Some(expr) = unwrap_expression(Some(child)) else {
+        let Some(expr) = unwrap_through(Some(child), script_wrappers()) else {
             continue;
         };
         if let Some(text) = literal_text(data, expr) {
@@ -231,7 +272,7 @@ fn callbacks(call: Node<'_>) -> Vec<Node<'_>> {
     let mut found = Vec::new();
     let mut cursor = arguments.walk();
     for child in arguments.children(&mut cursor) {
-        if let Some(expr) = unwrap_expression(Some(child))
+        if let Some(expr) = unwrap_through(Some(child), script_wrappers())
             && CALLBACKS.contains(&expr.kind())
         {
             found.push(expr);
@@ -243,7 +284,7 @@ fn callbacks(call: Node<'_>) -> Vec<Node<'_>> {
 fn argument_list_parent(node: Node<'_>) -> Option<Node<'_>> {
     let mut current = node.parent();
     while let Some(cur) = current {
-        if !WRAPPERS.contains(&cur.kind()) {
+        if !script_wrappers().contains(&cur.kind()) {
             break;
         }
         current = cur.parent();
@@ -371,12 +412,17 @@ fn append_method(
     );
 }
 
-fn declarator_callback(declarator: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+fn declarator_callback<'a>(declarator: Node<'a>, language: &str) -> Option<(Node<'a>, Node<'a>)> {
     if declarator.kind() != "variable_declarator" {
         return None;
     }
     let ident = child_of_type(declarator, &["identifier"])?;
-    let value = unwrap_expression(declarator.child_by_field_name("value"))?;
+    // The Python crapper has no Vue support to follow.
+    let value = if python_wrapping() && language != "vue" {
+        child_of_type(declarator, CALLBACKS)?
+    } else {
+        unwrap_expression(declarator.child_by_field_name("value"))?
+    };
     if !CALLBACKS.contains(&value.kind()) {
         return None;
     }
@@ -397,7 +443,7 @@ fn append_arrows(
     }
     let mut cursor = node.walk();
     for declarator in node.children(&mut cursor) {
-        let Some((ident, value)) = declarator_callback(declarator) else {
+        let Some((ident, value)) = declarator_callback(declarator, language) else {
             continue;
         };
         append_function(

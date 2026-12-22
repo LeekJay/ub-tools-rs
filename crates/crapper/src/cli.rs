@@ -10,6 +10,7 @@ use crate::discover::{
 };
 pub use crate::git_diff::GitError;
 use crate::git_diff::{ChangedLines, changed_scope, entry_overlaps_changes};
+use crate::languages::typescript::set_python_wrapping;
 use crate::metrics::write_metrics;
 use crate::model::Entry;
 use crate::path_util::{resolve_path, to_posix};
@@ -70,6 +71,10 @@ Options:
   --format <fmt>                Output format: text or json. Default: text.
   --json                        Same as --format json.
   --no-cache                    Disable incremental AST caching.
+  --python-wrapping             Read TypeScript and JavaScript as the Python
+                                crapper does: only parentheses wrap a callback,
+                                and `const f = ...` counts only when the value
+                                is itself a function. Implies --no-cache.
 
 Arguments:
   path              File or directory to analyze. Test paths are included when
@@ -122,6 +127,7 @@ pub struct Options {
     pub base: Option<String>,
     pub format: String,
     pub no_cache: bool,
+    pub python_wrapping: bool,
 }
 
 impl Default for Options {
@@ -143,6 +149,7 @@ impl Default for Options {
             base: None,
             format: "text".to_string(),
             no_cache: false,
+            python_wrapping: false,
         }
     }
 }
@@ -223,6 +230,12 @@ pub fn parse_args(args: &[String]) -> Options {
                 index += 1;
             }
             "--no-cache" => {
+                options.no_cache = true;
+                index += 1;
+            }
+            "--python-wrapping" => {
+                // Cached analyses were made under the default rules.
+                options.python_wrapping = true;
                 options.no_cache = true;
                 index += 1;
             }
@@ -618,6 +631,7 @@ pub fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
         }
         return options.exit_code;
     }
+    set_python_wrapping(options.python_wrapping);
 
     let root = resolve_path(&options.project_root);
     let selection = match resolve_selection(&options, &root) {
