@@ -13,27 +13,17 @@ pub fn crap_score(complexity: usize, coverage_pct: Option<f64>) -> Option<f64> {
     Some((cc * cc * uncovered * uncovered * uncovered) + cc)
 }
 
-/// Round to 4 decimal places using round-half-to-even to match Python `round(x, 4)`.
+/// Round to 4 decimal places like Python `round(x, 4)`: the exact binary value is rounded
+/// half to even, so a decimal tie such as 62.86875 follows the double actually stored.
 pub fn round_metric(value: Option<f64>) -> Option<f64> {
     let v = value?;
     if !v.is_finite() {
         return Some(v);
     }
-    let scaled = v * 10_000.0;
-    let floor = scaled.floor();
-    let frac = scaled - floor;
-    let rounded = if (frac - 0.5).abs() < 1e-12 {
-        // Tie: pick even integer.
-        if (floor as i64) % 2 == 0 {
-            floor
-        } else {
-            floor + 1.0
-        }
-    } else {
-        scaled.round()
-    };
-    let out = rounded / 10_000.0;
-    Some(if out == 0.0 { 0.0 } else { out })
+    let rounded: f64 = format!("{v:.4}")
+        .parse()
+        .expect("a formatted finite float parses");
+    Some(if rounded == 0.0 { 0.0 } else { rounded })
 }
 
 pub fn make_entry(function: &Function, coverage: Option<f64>) -> Entry {
@@ -90,6 +80,26 @@ mod tests {
             path: "src/demo/core.clj".to_string(),
             language: "clojure".to_string(),
         }
+    }
+
+    #[test]
+    fn rounding_follows_python_round_on_the_stored_double() {
+        // Expected values come from Python `round(x, 4)`.
+        let cases = [
+            (62.86875, 62.8687),
+            (0.00005, 0.0001),
+            (0.00015, 0.0001),
+            (1.00005, 1.0001),
+            (2.00005, 2.0),
+            (16.66665, 16.6667),
+            (30.00004999, 30.0),
+            (12345.67895, 12345.6789),
+            (1e-9, 0.0),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(round_metric(Some(input)), Some(expected), "{input}");
+        }
+        assert_eq!(round_metric(None), None);
     }
 
     #[test]
