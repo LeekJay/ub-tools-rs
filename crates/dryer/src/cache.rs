@@ -10,7 +10,7 @@ use ub_runtime::{
 
 use super::model::Entry;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const MAX_CACHED_FILES: usize = 25_000;
 const TOOL_NAME: &str = "dryer";
 
