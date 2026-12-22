@@ -146,6 +146,26 @@ fn is_skipped_dir_name(name: &str) -> bool {
     SKIP_DIRS.contains(&name) || TEST_DIRS.contains(&name)
 }
 
+/// The source file a walked entry stands for. Like Python's `os.walk`, a link to a
+/// file counts as a file and a link to a directory is not followed.
+fn source_entry(entry: walkdir::DirEntry) -> Option<PathBuf> {
+    let path = entry.path();
+    let linked = entry.path_is_symlink();
+    if !(entry.file_type().is_file() || linked && path.is_file()) {
+        return None;
+    }
+    if language_of(path).is_none() || is_test_file(path) {
+        return None;
+    }
+    // The Python crapper resolves what it found, so a link and its target are
+    // scored once.
+    Some(if linked {
+        resolve_path(path)
+    } else {
+        path.to_path_buf()
+    })
+}
+
 fn walk_root(root: &Path) -> Vec<PathBuf> {
     let resolved_root = resolve_path(root);
     if !resolved_root.exists() {
@@ -167,16 +187,7 @@ fn walk_root(root: &Path) -> Vec<PathBuf> {
             }
             true
         });
-    for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if language_of(path).is_none() || is_test_file(path) {
-            continue;
-        }
-        found.push(path.to_path_buf());
-    }
+    found.extend(walker.flatten().filter_map(source_entry));
     found
 }
 
@@ -224,5 +235,29 @@ mod tests {
         assert!(is_test_file("Card.spec.vue"));
         assert!(!is_test_file("Card.vue"));
         assert!(is_test_file("conftest.py"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_files_are_scored_once_and_linked_directories_are_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("crapper-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        for file in ["src/a.ts", "shared.ts", "lib/b.ts"] {
+            std::fs::write(dir.join(file), "export const a = 1;\n").unwrap();
+        }
+        symlink("../shared.ts", dir.join("src/linked.ts")).unwrap();
+        symlink("a.ts", dir.join("src/again.ts")).unwrap();
+        symlink("../lib", dir.join("src/lib")).unwrap();
+        symlink("missing.ts", dir.join("src/broken.ts")).unwrap();
+
+        let found = iter_source_files(&[dir.join("src")]);
+
+        let root = resolve_path(&dir);
+        assert_eq!(found, [root.join("shared.ts"), root.join("src/a.ts")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
