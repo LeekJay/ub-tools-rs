@@ -17,6 +17,8 @@ pub mod model;
 pub(crate) mod overlay;
 pub mod path_util;
 pub mod probe;
+pub(crate) mod python_runner;
+pub mod python_schemata;
 pub mod report;
 pub mod routing;
 pub mod runner;
