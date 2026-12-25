@@ -168,23 +168,26 @@ class _MutatorPlugin:
         self.failure_parts: list[str] = []
         self.run_reports: list = []
 
-    def reset_baseline(self) -> None:
-        self.recording = True
+    def _reset_run_fields(self, recording: bool) -> None:
+        self.recording = recording
         self.current_nodeid = None
-        self.item_hits.clear()
-        self.item_infects.clear()
-        self.item_durations.clear()
-        self.item_failed.clear()
-        self.module_hits.clear()
-        self.module_infects.clear()
         self.failure_parts.clear()
         self.run_reports.clear()
 
+    def reset_baseline(self) -> None:
+        for bucket in (
+            self.item_hits,
+            self.item_infects,
+            self.item_durations,
+            self.item_failed,
+            self.module_hits,
+            self.module_infects,
+        ):
+            bucket.clear()
+        self._reset_run_fields(True)
+
     def begin_run(self) -> None:
-        self.recording = False
-        self.current_nodeid = None
-        self.failure_parts.clear()
-        self.run_reports.clear()
+        self._reset_run_fields(False)
 
     def _record_event(self, site_id: int, mod_set: set[int], item_map: dict[str, set[int]]) -> None:
         if not self.recording:

@@ -29,7 +29,9 @@ use crate::python_schemata::{
 use crate::runner::{
     BaselineCache, Command, Runner, apply_process_group, display_command, reap_bounded,
 };
-use crate::vitest::{TailBuffer, alloc_ipc_id, kill_and_reap_worker, spawn_tagged_stderr_drain};
+use crate::vitest::{
+    TailBuffer, WorkerIo, alloc_ipc_id, kill_worker_state, spawn_tagged_stderr_drain,
+};
 
 const PYTEST_DRIVER_SCRIPT: &str = include_str!("pytest_driver.py");
 const DRIVER_FILENAME: &str = ".mutator-pytest-driver.py";
@@ -323,28 +325,11 @@ impl PythonWorker {
         id: u64,
         deadline: Instant,
     ) -> Result<Option<DriverReply>, String> {
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.kill_and_reap();
-                return Ok(None);
-            }
-            match self.events_rx.recv_timeout(remaining) {
-                Ok(reply) if reply.id == id as i64 || reply.id < 0 => return Ok(Some(reply)),
-                Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.kill_and_reap();
-                    return Ok(None);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.kill_and_reap();
-                    return Err(format!(
-                        "python worker exited unexpectedly\n{}",
-                        self.tail.snapshot_tail(TAIL_BYTES)
-                    ));
-                }
-            }
+        let res = recv_matching_reply(&self.events_rx, id, deadline, &self.tail);
+        if matches!(res, Ok(None) | Err(_)) {
+            self.kill_and_reap();
         }
+        res
     }
 
     fn send_and_recv<T: Serialize>(
@@ -446,11 +431,14 @@ impl PythonWorker {
     }
 
     fn kill_and_reap(&mut self) {
-        self.alive = false;
-        kill_and_reap_worker(
+        kill_worker_state(
+            &mut self.alive,
             &mut self.child,
-            &mut self.stdin,
-            (&mut self.stdout_thread, &mut self.stderr_thread),
+            WorkerIo {
+                stdin: &mut self.stdin,
+                stdout_thread: &mut self.stdout_thread,
+                stderr_thread: &mut self.stderr_thread,
+            },
             POST_KILL_REAP,
         );
     }
@@ -474,12 +462,7 @@ impl PythonWorker {
         let _ = self.stdin.take();
         reap_bounded(&mut self.child, CLOSE_GRACE);
         if matches!(self.child.try_wait(), Ok(None)) {
-            kill_and_reap_worker(
-                &mut self.child,
-                &mut self.stdin,
-                (&mut self.stdout_thread, &mut self.stderr_thread),
-                POST_KILL_REAP,
-            );
+            self.kill_and_reap();
             return;
         }
         let _ = self.stdout_thread.take();
@@ -494,6 +477,39 @@ impl PythonWorker {
 impl Drop for PythonWorker {
     fn drop(&mut self) {
         self.shutdown_gracefully();
+    }
+}
+
+fn recv_event_step(
+    result: Result<DriverReply, mpsc::RecvTimeoutError>,
+    id: u64,
+    tail: &TailBuffer,
+) -> Result<Option<Option<DriverReply>>, String> {
+    match result {
+        Ok(reply) if reply.id == id as i64 || reply.id < 0 => Ok(Some(Some(reply))),
+        Ok(_) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(Some(None)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "python worker exited unexpectedly\n{}",
+            tail.snapshot_tail(TAIL_BYTES)
+        )),
+    }
+}
+
+fn recv_matching_reply(
+    events_rx: &mpsc::Receiver<DriverReply>,
+    id: u64,
+    deadline: Instant,
+    tail: &TailBuffer,
+) -> Result<Option<DriverReply>, String> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        if let Some(done) = recv_event_step(events_rx.recv_timeout(remaining), id, tail)? {
+            return Ok(done);
+        }
     }
 }
 
@@ -1320,19 +1336,15 @@ fn run_batches_and_finish(
     })
 }
 
-/// Execute a Python Mutant Schemata plan and return execution outcome (with embedded killers map).
-pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
+fn execute_python_schemata_inner<R: Runner + Sync>(
     req: &FileExecutionRequest<'_>,
     runner: &R,
     baselines: &mut BaselineCache,
     pool_slot: &mut Option<ReusablePythonPool>,
     command: &Command,
     cwd: &Path,
-) -> PythonSchemataRunResult {
-    let prepared = match prepare_python_run(req, command, cwd) {
-        Ok(p) => p,
-        Err(early) => return early,
-    };
+) -> Result<PlanExecutionOutcome, PythonSchemataRunResult> {
+    let prepared = prepare_python_run(req, command, cwd)?;
     let file_spec = FilePayload {
         rel: &prepared.rel,
         abs: &prepared.abs,
@@ -1343,24 +1355,19 @@ pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
         prepared.abs,
         prepared.plan.transformed_source.len()
     )];
-    let (pool, baseline) = match start_python_baseline(
+    let (pool, baseline) = start_python_baseline(
         pool_slot,
         &prepared,
         &file_spec,
         &file_sig,
         command,
         runner.is_verbose(),
-    ) {
-        Ok(pair) => pair,
-        Err(early) => return early,
-    };
+    )?;
     let baseline_seconds = baseline.duration_ms / 1000.0;
-    let timeout_s = match req.timeout_policy.validate_against_baseline(baseline_seconds) {
-        Ok(t) => t,
-        Err(message) => {
-            return done_result(PlanExecutionOutcome::TimeoutCapTooLow { message });
-        }
-    };
+    let timeout_s = req
+        .timeout_policy
+        .validate_against_baseline(baseline_seconds)
+        .map_err(|message| done_result(PlanExecutionOutcome::TimeoutCapTooLow { message }))?;
     let routing = build_site_routes(req.selected, &prepared.plan, &baseline);
     let batch_args = BatchRunArgs {
         req,
@@ -1372,10 +1379,7 @@ pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
         file_sig: &file_sig,
         verbose: runner.is_verbose(),
     };
-    let mut run_out = match run_batches_and_finish(pool, &batch_args) {
-        Ok(res) => res,
-        Err(reason) => return unavailable_result(reason),
-    };
+    let mut run_out = run_batches_and_finish(pool, &batch_args).map_err(unavailable_result)?;
     let canary_ctx = CanaryMergeCtx {
         req,
         command,
@@ -1393,12 +1397,27 @@ pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
         &mut run_out.outcomes,
         &mut run_out.killers,
     ) {
-        return done_result(err_outcome);
+        return Ok(err_outcome);
     }
-    done_result(PlanExecutionOutcome::Completed {
+    Ok(PlanExecutionOutcome::Completed {
         outcomes: run_out.outcomes,
         killers: run_out.killers,
     })
+}
+
+/// Execute a Python Mutant Schemata plan and return execution outcome (with embedded killers map).
+pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    pool_slot: &mut Option<ReusablePythonPool>,
+    command: &Command,
+    cwd: &Path,
+) -> PythonSchemataRunResult {
+    match execute_python_schemata_inner(req, runner, baselines, pool_slot, command, cwd) {
+        Ok(outcome) => done_result(outcome),
+        Err(early) => early,
+    }
 }
 
 #[cfg(test)]
@@ -1699,6 +1718,47 @@ class Session:
         assert!(apply_single_reply(&mut pool, &route, Ok(Some(bad_rep)), &mut ctx).is_err());
         assert_eq!(ctx.killers.get(&sites[0].mutation_id).map(String::as_str), Some("tests/t.py"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_outcome_and_reply_recv_cover_all_branches() {
+        assert!(map_restart_outcome(BootOutcome::Ready(Box::default())).is_ok());
+        assert_eq!(
+            map_restart_outcome(BootOutcome::Unsupported("missing".into())).unwrap_err(),
+            "missing"
+        );
+        assert!(
+            map_restart_outcome(BootOutcome::BaselineFailed("boom".into()))
+                .unwrap_err()
+                .contains("boom")
+        );
+
+        let tail = TailBuffer::default();
+        tail.push_line("stderr-hint");
+        let (tx, rx) = mpsc::channel();
+        tx.send(DriverReply { id: 99, ..Default::default() }).unwrap();
+        tx.send(DriverReply { id: 5, ok: true, ..Default::default() }).unwrap();
+        let got = recv_matching_reply(&rx, 5, Instant::now() + Duration::from_secs(1), &tail)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, 5);
+
+        tx.send(DriverReply { id: -1, reason: "err".into(), ..Default::default() }).unwrap();
+        let neg = recv_matching_reply(&rx, 7, Instant::now() + Duration::from_secs(1), &tail)
+            .unwrap()
+            .unwrap();
+        assert_eq!(neg.id, -1);
+
+        let zero_to = recv_matching_reply(&rx, 8, Instant::now(), &tail).unwrap();
+        assert!(zero_to.is_none());
+
+        let wait_to = recv_matching_reply(&rx, 8, Instant::now() + Duration::from_millis(15), &tail)
+            .unwrap();
+        assert!(wait_to.is_none());
+
+        drop(tx);
+        let disc = recv_matching_reply(&rx, 8, Instant::now() + Duration::from_secs(1), &tail);
+        assert!(disc.unwrap_err().contains("stderr-hint"));
     }
 
     #[test]

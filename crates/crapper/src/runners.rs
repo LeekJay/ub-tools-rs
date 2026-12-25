@@ -1400,13 +1400,21 @@ fn rust_build_jobs_env() -> Option<String> {
     )
 }
 
-fn run_rust_module_coverage(root: &Path, module: &Path, kind: &str, env: &[(&str, &str)]) {
+fn run_rust_module_coverage_with<F>(
+    root: &Path,
+    module: &Path,
+    kind: &str,
+    env: &[(&str, &str)],
+    run: F,
+) where
+    F: FnOnce(&ShellCommand, &Path, &[(&str, &str)]) -> i32,
+{
     let report = coverage_report(root, module, "rust");
     if let Some(parent) = report.parent() {
         let _ = fs::create_dir_all(parent);
     }
     remove_file(&report);
-    let code = run_shell_with_env(
+    let code = run(
         &ShellCommand::Args(rust_coverage_command(kind, &report)),
         module,
         env,
@@ -1417,6 +1425,10 @@ fn run_rust_module_coverage(root: &Path, module: &Path, kind: &str, env: &[(&str
             module.display()
         ));
     }
+}
+
+fn run_rust_module_coverage(root: &Path, module: &Path, kind: &str, env: &[(&str, &str)]) {
+    run_rust_module_coverage_with(root, module, kind, env, run_shell_with_env);
 }
 
 fn cover_rust(root: &Path, files: &[PathBuf]) {
@@ -1726,6 +1738,19 @@ mod tests {
         assert!(present_languages(&[root.join("App.vue")]).contains("typescript"));
         assert!(!present_languages(&[root.join("notes.txt")]).contains("rust"));
         cover_rust(&root, &[root.join("orphan.rs")]);
+        let stale = coverage_report(&root, &root, "rust");
+        write_file(&stale, "stale");
+        let mut seen = Vec::new();
+        run_rust_module_coverage_with(&root, &root, "llvm-cov", &[("CARGO_BUILD_JOBS", "1")], |cmd, cwd, env| {
+            seen.push((cwd.to_path_buf(), env.len(), matches!(cmd, ShellCommand::Args(a) if a.contains(&"llvm-cov".into()))));
+            0
+        });
+        assert!(!stale.exists());
+        assert_eq!(seen, vec![(root.clone(), 1, true)]);
+        run_rust_module_coverage_with(&root, &root, "tarpaulin", &[], |cmd, _cwd, _env| {
+            assert!(matches!(cmd, ShellCommand::Args(a) if a.contains(&"tarpaulin".into())));
+            1
+        });
         let _ = rust_build_jobs_env();
         let _ = fs::remove_dir_all(&root);
     }

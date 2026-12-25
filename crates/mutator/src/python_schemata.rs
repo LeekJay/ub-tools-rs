@@ -22,7 +22,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::model::Site;
 use crate::schemata::{
-    SpanIndex, binary_operator_node, lookup_op_helper, node_text, splice_range,
+    SpanIndex, binary_operator_node, is_named_call, lookup_op_helper, node_text, splice_range,
     unary_operator_node,
 };
 
@@ -276,18 +276,11 @@ fn child_scope_flags(parent: Node<'_>, child: Node<'_>, flags: ScopeFlags) -> Sc
     }
 }
 
-fn is_super_call(node: Node<'_>, source: &str) -> bool {
-    node.kind() == "call"
-        && node
-            .child_by_field_name("function")
-            .is_some_and(|f| node_text(source, f) == "super")
-}
-
 fn has_lambda_incompatible_node(node: Node<'_>, source: &str) -> bool {
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         if matches!(cur.kind(), "await" | "yield" | "named_expression")
-            || is_super_call(cur, source)
+            || is_named_call(cur, source, "call", "super")
         {
             return true;
         }
@@ -391,13 +384,8 @@ impl<'a> PyRewriteCtx<'a> {
     }
 
     fn rebuild_span_index(&mut self) {
-        let active = &self.active_ids;
-        self.span_index.rebuild(
-            self.by_span
-                .iter()
-                .filter(|(_, entry)| active.contains(&entry.id))
-                .map(|(&(s, e), entry)| (s, e, entry.id)),
-        );
+        self.span_index
+            .rebuild_active(&self.by_span, &self.active_ids, |entry| entry.id);
     }
 
     fn mark_fallback(&mut self, id: usize, mode: PythonSchemataSiteMode, reason: &str) {

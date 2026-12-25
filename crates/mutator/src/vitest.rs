@@ -1825,11 +1825,14 @@ impl VitestWorker {
     }
 
     fn kill_and_reap(&mut self) {
-        self.alive = false;
-        kill_and_reap_worker(
+        kill_worker_state(
+            &mut self.alive,
             &mut self.child,
-            &mut self.stdin,
-            (&mut self._stdout_thread, &mut self._stderr_thread),
+            WorkerIo {
+                stdin: &mut self.stdin,
+                stdout_thread: &mut self._stdout_thread,
+                stderr_thread: &mut self._stderr_thread,
+            },
             POST_KILL_REAP,
         );
     }
@@ -1896,6 +1899,27 @@ pub(crate) fn alloc_ipc_id(next_id: &mut u64) -> u64 {
     let id = *next_id;
     *next_id += 1;
     id
+}
+
+pub(crate) struct WorkerIo<'a> {
+    pub stdin: &'a mut Option<BufWriter<ChildStdin>>,
+    pub stdout_thread: &'a mut Option<JoinHandle<()>>,
+    pub stderr_thread: &'a mut Option<JoinHandle<()>>,
+}
+
+pub(crate) fn kill_worker_state(
+    alive: &mut bool,
+    child: &mut Child,
+    io: WorkerIo<'_>,
+    reap_wait: Duration,
+) {
+    *alive = false;
+    kill_and_reap_worker(
+        child,
+        io.stdin,
+        (io.stdout_thread, io.stderr_thread),
+        reap_wait,
+    );
 }
 
 pub(crate) fn kill_and_reap_worker(

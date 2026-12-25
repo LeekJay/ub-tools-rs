@@ -934,4 +934,40 @@ mod tests {
             vec![2]
         );
     }
+
+    #[test]
+    fn excludes_asymmetric_let_chains_on_left_and_right() {
+        for (name, source) in [
+            (
+                "lhs_let_condition",
+                "pub fn f(opt: Option<i32>, flag: bool) -> bool {\n    if let Some(a) = opt && flag { a > 0 } else { false }\n}\n",
+            ),
+            (
+                "rhs_let_condition",
+                "pub fn f(opt: Option<i32>, flag: bool) -> bool {\n    if flag && let Some(a) = opt { a > 0 } else { false }\n}\n",
+            ),
+        ] {
+            let amp = source.find("&&").expect("&&");
+            let sites = vec![test_site(2, amp, amp + 2, "&&", "||", "m-let")];
+            let plan = compile_rust_schemata(source, &sites);
+            assert_eq!(
+                plan.site_plans[0].mode,
+                RustSchemataSiteMode::FallbackSubprocess,
+                "{name} must fall back"
+            );
+            assert!(
+                matches!(
+                    plan.site_plans[0].reason.as_deref(),
+                    Some("let_chain" | "unsupported_construct")
+                ),
+                "{name} got unexpected reason: {:?}",
+                plan.site_plans[0].reason
+            );
+        }
+
+        let plain = "pub fn f(a: bool, b: bool) -> bool {\n    if a && b { true } else { false }\n}\n";
+        let amp = plain.find("&&").expect("&&");
+        let plan = compile_rust_schemata(plain, &[test_site(2, amp, amp + 2, "&&", "||", "m-and")]);
+        assert_eq!(plan.site_plans[0].mode, RustSchemataSiteMode::Schematized);
+    }
 }

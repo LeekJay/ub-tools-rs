@@ -126,15 +126,25 @@ pub(crate) fn operator_between<'tree>(
     })
 }
 
+fn operator_between_fields<'tree>(
+    node: Node<'tree>,
+    start_field: Option<&str>,
+    end_field: &str,
+) -> Option<Node<'tree>> {
+    let min_start = match start_field {
+        Some(field) => node.child_by_field_name(field)?.end_byte(),
+        None => 0,
+    };
+    let max_end = node.child_by_field_name(end_field)?.start_byte();
+    operator_between(node, min_start, max_end)
+}
+
 pub(crate) fn binary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let left = node.child_by_field_name("left")?;
-    let right = node.child_by_field_name("right")?;
-    operator_between(node, left.end_byte(), right.start_byte())
+    operator_between_fields(node, Some("left"), "right")
 }
 
 pub(crate) fn unary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let arg = node.child_by_field_name("argument")?;
-    operator_between(node, 0, arg.start_byte())
+    operator_between_fields(node, None, "argument")
 }
 
 fn is_const_enum(node: Node<'_>, source: &str) -> bool {
@@ -211,11 +221,20 @@ fn is_static_field(node: Node<'_>, source: &str) -> bool {
         .any(|c| node_text(source, c) == "static")
 }
 
-fn is_define_options_call(node: Node<'_>, source: &str) -> bool {
-    node.kind() == "call_expression"
+pub(crate) fn is_named_call(
+    node: Node<'_>,
+    source: &str,
+    call_kind: &str,
+    callee: &str,
+) -> bool {
+    node.kind() == call_kind
         && node
             .child_by_field_name("function")
-            .is_some_and(|f| node_text(source, f) == "defineOptions")
+            .is_some_and(|f| node_text(source, f) == callee)
+}
+
+fn is_define_options_call(node: Node<'_>, source: &str) -> bool {
+    is_named_call(node, source, "call_expression", "defineOptions")
 }
 
 fn is_deferred_member_child(parent: Node<'_>, child: Node<'_>, source: &str) -> bool {
@@ -369,6 +388,18 @@ impl SpanIndex {
         self.sorted.sort_unstable();
     }
 
+    pub(crate) fn rebuild_active<T>(
+        &mut self,
+        by_span: &HashMap<(usize, usize), T>,
+        active_ids: &HashSet<usize>,
+        id_of: impl Fn(&T) -> usize,
+    ) {
+        self.rebuild(by_span.iter().filter_map(|(&(s, e), entry)| {
+            let id = id_of(entry);
+            active_ids.contains(&id).then_some((s, e, id))
+        }));
+    }
+
     pub(crate) fn has_active_site_in(&self, start: usize, end: usize) -> bool {
         let pos = self.sorted.partition_point(|&(s, _, _)| s < start);
         for &(s, e, _) in &self.sorted[pos..] {
@@ -474,13 +505,8 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn rebuild_sorted_spans(&mut self) {
-        let active = &self.active_ids;
-        self.span_index.rebuild(
-            self.by_span
-                .iter()
-                .filter(|(_, entry)| active.contains(&entry.id))
-                .map(|(&(s, e), entry)| (s, e, entry.id)),
-        );
+        self.span_index
+            .rebuild_active(&self.by_span, &self.active_ids, |entry| entry.id);
     }
 
     fn has_active_site_in(&self, start: usize, end: usize) -> bool {
