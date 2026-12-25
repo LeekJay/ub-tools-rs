@@ -22,6 +22,8 @@ pub mod python_schemata;
 pub mod report;
 pub mod routing;
 pub mod runner;
+pub(crate) mod rust_runner;
+pub mod rust_schemata;
 pub mod schemata;
 pub(crate) mod schemata_runner;
 pub mod sites;
