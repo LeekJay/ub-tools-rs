@@ -97,6 +97,12 @@ export function invalidateModuleImporters(em, byNorm, cur, seen, enqueue) {
   }
 }
 
+export function invalidateMockTarget(em, id, mod) {
+  if (mod && !id.startsWith('mock:') && !isVendorModuleId(id)) {
+    em.invalidateModule(mod);
+  }
+}
+
 export function invalidateMockImporters(ws) {
   const em = ws && ws.evaluatedModules;
   if (!em || !(em.idToModuleMap instanceof Map) || typeof em.invalidateModule !== 'function') return;
@@ -108,7 +114,10 @@ export function invalidateMockImporters(ws) {
     seen.add(id);
     queue.push(mod);
   };
-  seedMockQueue(em.idToModuleMap, byNorm, enqueue);
+  seedMockQueue(em.idToModuleMap, byNorm, (id, mod) => {
+    invalidateMockTarget(em, id, mod);
+    enqueue(id, mod);
+  });
   while (queue.length > 0) {
     invalidateModuleImporters(em, byNorm, queue.pop(), seen, enqueue);
   }
@@ -283,6 +292,7 @@ const STATE_GUARD_SERIALIZED = [
   seedMockQueue,
   resolveEvalHit,
   invalidateModuleImporters,
+  invalidateMockTarget,
   invalidateMockImporters,
   clearStorageInstance,
   resetDomElement,

@@ -1187,6 +1187,30 @@ test('Generic state guard resets plain window descriptors, setter window, DOM, s
   });
   assert.deepEqual(invalidated.sort(), ['/repo/src/comp.spec.ts', '/repo/src/comp.vue']);
 
+  // Real module sharing a path with a mock: entry must itself be invalidated even when it also imports another mocked module.
+  const crossInvalidated = [];
+  const feedbackMock = { id: 'mock:/repo/src/feedback.ts', importers: new Set() };
+  const feedbackReal = { id: '/repo/src/feedback.ts', importers: new Set(['/repo/src/list.vue']) };
+  const listMock = { id: 'mock:/repo/src/list.vue', importers: new Set() };
+  const listReal = { id: '/repo/src/list.vue', importers: new Set(['/repo/src/list.spec.ts']) };
+  const listSpec = { id: '/repo/src/list.spec.ts', importers: new Set() };
+  invalidateMockImporters({
+    evaluatedModules: {
+      idToModuleMap: new Map([
+        [feedbackMock.id, feedbackMock],
+        [feedbackReal.id, feedbackReal],
+        [listMock.id, listMock],
+        [listReal.id, listReal],
+        [listSpec.id, listSpec],
+      ]),
+      invalidateModule(m) { crossInvalidated.push(m.id); },
+    },
+  });
+  assert.deepEqual(
+    crossInvalidated.sort(),
+    ['/repo/src/feedback.ts', '/repo/src/list.spec.ts', '/repo/src/list.vue'],
+  );
+
   const fn = new Function('globalThis', STATE_GUARD_SETUP_SOURCE);
   const sandbox = { __vitest_worker__: { providedContext: { __mutator_active__: 5 } } };
   fn(sandbox);

@@ -18,7 +18,16 @@ pub(crate) const JS_EXTENSIONS: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue",
 ];
 
-const SKIP_DIRS: &[&str] = &[".git", "target", "dist", "build", ".next", ".nuxt", "coverage"];
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "vendor",
+    "venv",
+    "__pycache__",
+];
 
 static SPECIFIER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:from|import|require)\s*\(?\s*['"](\.[^'"]*)['"]"#).expect("valid regex")
@@ -34,7 +43,7 @@ pub(crate) fn has_js_extension(path: &Path) -> bool {
 }
 
 fn is_skip_dir(name: &str) -> bool {
-    name == "node_modules" || SKIP_DIRS.contains(&name)
+    name == "node_modules" || name.starts_with('.') || SKIP_DIRS.contains(&name)
 }
 
 fn strip_js_extension_str(path: &str) -> &str {
@@ -537,6 +546,36 @@ mod tests {
 
         let fallback = graph.overlay_importers_for_specs("src/target.ts", &["direct".into()]);
         assert_eq!(fallback, full_r);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_hidden_dirs_and_build_output_dirs() {
+        let root = temp_dir("skip-hidden-out");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".alma-snapshots")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("src/target.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            root.join("src/real.ts"),
+            "import { x } from './target';\nexport const r = x;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".alma-snapshots/ghost.ts"),
+            "import { x } from '../src/target';\nvoid x;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("out/bundle.js"),
+            "import { x } from '../src/target';\nvoid x;\n",
+        )
+        .unwrap();
+
+        let graph = ImportGraph::build(&root);
+        let importers = graph.importers_of("src/target.ts");
+        assert_eq!(importers, HashSet::from(["src/real.ts".to_string()]));
 
         let _ = std::fs::remove_dir_all(&root);
     }
