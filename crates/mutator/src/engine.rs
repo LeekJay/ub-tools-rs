@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::killer_cache::{KillContext, KillerCache, RunnerKey, runner_fingerprint};
 use crate::metrics::{load_history, source_key, write_results};
 use crate::model::{FormResult, History, RunResult, ScanFileData, Site};
 use crate::path_util::{resolve_path, to_posix};
@@ -564,6 +565,7 @@ pub fn mutate_file_cached_with_history<R: Runner + Sync, E: EngineProvider>(
         Some(history),
         cached_sites,
         None,
+        None,
         provider,
     )
 }
@@ -578,6 +580,7 @@ pub(crate) fn mutate_file_cached_with_context<R: Runner + Sync, E: EngineProvide
     history: &History,
     cached_sites: Option<&[Site]>,
     ctx: &mut WorkerContext,
+    killer_cache: Option<&mut KillerCache>,
     provider: &E,
 ) -> RunResult {
     mutate_file_impl(
@@ -589,6 +592,7 @@ pub(crate) fn mutate_file_cached_with_context<R: Runner + Sync, E: EngineProvide
         Some(history),
         cached_sites,
         Some(ctx),
+        killer_cache,
         provider,
     )
 }
@@ -613,6 +617,7 @@ pub fn mutate_file_with_history<R: Runner + Sync, E: EngineProvider>(
         Some(history),
         None,
         None,
+        None,
         provider,
     )
 }
@@ -627,7 +632,7 @@ pub fn mutate_file_with<R: Runner + Sync, E: EngineProvider>(
     provider: &E,
 ) -> RunResult {
     mutate_file_impl(
-        path, root, runner, opts, baselines, None, None, None, provider,
+        path, root, runner, opts, baselines, None, None, None, None, provider,
     )
 }
 
@@ -886,6 +891,46 @@ fn resolve_file_history<'a>(
     }
 }
 
+struct PreparedKillerState {
+    runner_fp: String,
+    tree_fp: Option<String>,
+}
+
+fn apply_killer_cache<E: EngineProvider>(
+    loaded: &MutableSource,
+    opts: &MutateOptions<'_>,
+    digests: &HashMap<(String, String), String>,
+    selected: Vec<Site>,
+    outcomes: &mut HashMap<String, String>,
+    killer_cache: Option<&mut KillerCache>,
+    provider: &E,
+) -> (Vec<Site>, Option<PreparedKillerState>) {
+    if opts.mutate_all {
+        return (selected, None);
+    }
+    let Some(cache) = killer_cache else {
+        return (selected, None);
+    };
+    let runner_fp = runner_fingerprint(&RunnerKey {
+        language: loaded.language,
+        test_command: opts.test_command,
+        xcode_scheme: opts.xcode_scheme,
+        xcode_destination: opts.xcode_destination,
+    });
+    let tree_fp = cache.current_tree_fingerprint(&loaded.root, &loaded.path, &loaded.source, provider);
+    let kctx = KillContext {
+        file_key: &loaded.file_key,
+        runner_fp: &runner_fp,
+        digests,
+        test_tree_fp: tree_fp.as_deref(),
+    };
+    let (remaining, skipped) = cache.partition_cached_kills(&loaded.root, &selected, &kctx);
+    for mutation_id in skipped {
+        outcomes.insert(mutation_id, "killed".to_string());
+    }
+    (remaining, Some(PreparedKillerState { runner_fp, tree_fp }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
     path: &Path,
@@ -896,6 +941,7 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
     preloaded_history: Option<&History>,
     cached_sites: Option<&[Site]>,
     worker_ctx: Option<&mut WorkerContext>,
+    mut killer_cache: Option<&mut KillerCache>,
     provider: &E,
 ) -> RunResult {
     let loaded = match load_mutable_source(path, root, provider) {
@@ -913,7 +959,16 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
     let spans = provider.form_spans(&loaded.source, &loaded.path, &loaded.root);
     let selected = select_sites(&found, &covered, history, &digests, opts.mutate_all, opts.lines);
     let mut outcomes = carry_forward(&found, &covered, history, &digests);
-    warn_many(&loaded.file_key, &selected, opts.mutation_warning);
+    let (remaining, killer_state) = apply_killer_cache(
+        &loaded,
+        opts,
+        &digests,
+        selected,
+        &mut outcomes,
+        killer_cache.as_deref_mut(),
+        provider,
+    );
+    warn_many(&loaded.file_key, &remaining, opts.mutation_warning);
 
     let exec_ctx = SelectedExecutionContext {
         loaded: &loaded,
@@ -921,7 +976,7 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         covered: &covered,
         spans: &spans,
         digests: &digests,
-        selected: &selected,
+        selected: &remaining,
     };
     if let Err(early) = execute_selected_sites(
         &exec_ctx,
@@ -936,7 +991,7 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
     }
 
     let (executed_killed, executed_survived, executed_timeout) =
-        count_executed_outcomes(&selected, &outcomes);
+        count_executed_outcomes(&remaining, &outcomes);
     let policy = if opts.lines.is_none() {
         UnrecordedPolicy::CountAsSurvived
     } else {
@@ -955,6 +1010,15 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         Ok(paths) => paths,
         Err(early) => return *early,
     };
+    if let (Some(cache), Some(state)) = (killer_cache, killer_state) {
+        let kctx = KillContext {
+            file_key: &loaded.file_key,
+            runner_fp: &state.runner_fp,
+            digests: &digests,
+            test_tree_fp: state.tree_fp.as_deref(),
+        };
+        cache.record_kills(&kctx, &remaining, &outcomes);
+    }
     restore_if_dirty(&loaded.path, &loaded.original);
 
     RunResult {
@@ -2012,6 +2076,7 @@ mod tests {
             None,
             Some(&ten_sites[..2]),
             None,
+            None,
             &prov,
         );
         assert_eq!(res_nm.executed_killed, 1);
@@ -2050,6 +2115,7 @@ mod tests {
             None,
             Some(&eleven_sites),
             None,
+            None,
             &prov11,
         );
         assert_eq!(res_m.executed_killed, 10);
@@ -2073,6 +2139,7 @@ mod tests {
             None,
             Some(&ten_sites[..2]),
             None,
+            None,
             &prov,
         );
         assert!(res_write_err.baseline_failed);
@@ -2094,10 +2161,158 @@ mod tests {
             None,
             Some(&ten_sites[..1]),
             None,
+            None,
             &prov,
         );
         assert!(res_overlay_err.baseline_failed);
         assert!(res_overlay_err.baseline_message.contains("Worker overlay error"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn killer_cache_skips_killed_sites_without_double_counting_and_ignores_failures() {
+        struct CountingRunner(std::sync::atomic::AtomicUsize, i32);
+        impl Runner for CountingRunner {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> crate::runner::CommandResult {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let code = if self.1 >= 0 {
+                    self.1
+                } else if n == 0 {
+                    0
+                } else {
+                    1
+                };
+                crate::runner::CommandResult {
+                    code,
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: String::new(),
+                }
+            }
+        }
+        struct SimpleProv(Vec<Site>, FormSpanMap, HashMap<(String, String), String>);
+        impl DiscoverProvider for SimpleProv {
+            fn language_of(&self, p: &Path) -> Option<&'static str> {
+                (p.extension().and_then(|e| e.to_str()) == Some("py")).then_some("python")
+            }
+            fn is_test_filename(&self, n: &str) -> bool {
+                n.starts_with("test_")
+            }
+            fn skip_dirs(&self) -> &[&str] {
+                &["target", ".git", ".metrics"]
+            }
+            fn test_dirs(&self) -> &[&str] {
+                &["tests"]
+            }
+        }
+        impl EngineProvider for SimpleProv {
+            fn sites_in_file(&self, _: &str, _: &Path, _: &Path, _: &str) -> Vec<Site> {
+                self.0.clone()
+            }
+            fn form_digests(&self, _: &str, _: &Path, _: &Path) -> HashMap<(String, String), String> {
+                self.2.clone()
+            }
+            fn form_spans(&self, _: &str, _: &Path, _: &Path) -> FormSpanMap {
+                self.1.clone()
+            }
+            fn test_plan(&self, root: &Path, _: &Path, _: &str, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> (Command, PathBuf) {
+                (Command::Argv(vec!["pytest".into()]), root.to_path_buf())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("mutator_kc_engine_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        let src = root.join("calc.py");
+        std::fs::write(&src, "def add(a, b):\n    return a + b\n").unwrap();
+        std::fs::write(root.join("tests").join("test_calc.py"), "def test_add(): pass\n").unwrap();
+
+        let site = Site {
+            file: "calc.py".into(),
+            namespace: "calc".into(),
+            form_id: "defn/add".into(),
+            name: "add".into(),
+            line: 2,
+            start: 28,
+            end: 29,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "m_add".into(),
+            anchor_line: 2,
+        };
+        let key = ("calc".into(), "defn/add".into());
+        let spans = HashMap::from([(key.clone(), (1, 2, "add".into(), false))]);
+        let digests = HashMap::from([(key, "digest_v1".into())]);
+        let prov = SimpleProv(vec![site], spans, digests);
+        let hist = History::default();
+        let cov = HashSet::from([2]);
+        let mut baselines = BaselineCache::new();
+        let mut worker_ctx = WorkerContext::new();
+        let mut kcache = KillerCache::new();
+
+        let base_opts = MutateOptions {
+            covered_lines: Some(&cov),
+            ignore_coverage: false,
+            mutate_all: false,
+            lines: None,
+            test_command: None,
+            timeout_factor: 10.0,
+            timeout_cap: None,
+            persistent_mode: PersistentRunnerMode::Disabled,
+            schemata_mode: SchemataMode::Disabled,
+            full_graph: false,
+            mutation_warning: 50,
+            max_workers: Some(1),
+            xcode_scheme: None,
+            xcode_destination: None,
+            no_metrics: true,
+        };
+
+        // Baseline failure must not populate KillerCache.
+        let fail_runner = CountingRunner(std::sync::atomic::AtomicUsize::new(0), 1);
+        let fail_res = mutate_file_cached_with_context(
+            &src, &root, &fail_runner, &base_opts, &mut baselines, &hist, None, &mut worker_ctx, Some(&mut kcache), &prov,
+        );
+        assert!(fail_res.baseline_failed);
+        assert!(kcache.is_empty());
+
+        // Cold run executes baseline + mutant, kills site, records KillerCache.
+        let mut baselines = BaselineCache::new();
+        let kill_runner = CountingRunner(std::sync::atomic::AtomicUsize::new(0), -1);
+        let first = mutate_file_cached_with_context(
+            &src, &root, &kill_runner, &base_opts, &mut baselines, &hist, None, &mut worker_ctx, Some(&mut kcache), &prov,
+        );
+        assert_eq!(first.executed_killed, 1);
+        assert_eq!(first.forms[0].killed, 1);
+        assert!(kcache.is_dirty());
+        let cache_file = root.join("killers.cache");
+        assert!(kcache.flush_to(&cache_file, &HashSet::from(["calc.py".into()])));
+
+        // Retry skips in 0ms: runner is not called, total killed=1, executed_killed=0, zero write.
+        let mut reloaded = KillerCache::load_from(&cache_file);
+        let skip_runner = CountingRunner(std::sync::atomic::AtomicUsize::new(0), -1);
+        let second = mutate_file_cached_with_context(
+            &src, &root, &skip_runner, &base_opts, &mut baselines, &hist, None, &mut worker_ctx, Some(&mut reloaded), &prov,
+        );
+        assert_eq!(skip_runner.0.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(second.executed_killed, 0);
+        assert_eq!(second.forms[0].killed, 1);
+        assert_eq!(second.statuses.get("m_add").map(String::as_str), Some("killed"));
+        assert!(!reloaded.is_dirty());
+        assert!(!root.join(".metrics").exists());
+
+        // mutate_all bypasses KillerCache (baseline is already cached, so mutant returns 1 = KILLED).
+        let mutate_all_opts = MutateOptions { mutate_all: true, ..base_opts };
+        let force_runner = CountingRunner(std::sync::atomic::AtomicUsize::new(0), 1);
+        let third = mutate_file_cached_with_context(
+            &src, &root, &force_runner, &mutate_all_opts, &mut baselines, &hist, None, &mut worker_ctx, Some(&mut reloaded), &prov,
+        );
+        assert!(force_runner.0.load(std::sync::atomic::Ordering::Acquire) > 0);
+        assert_eq!(third.executed_killed, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

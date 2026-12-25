@@ -268,7 +268,11 @@ def extract_failing_sites(data: dict | None) -> list[dict]:
     return failing
 
 
-def check_mutator(root: pathlib.Path, args: argparse.Namespace) -> dict:
+def check_mutator(
+    root: pathlib.Path,
+    args: argparse.Namespace,
+    crapper_fresh_cov: bool = False,
+) -> dict:
     """Run targeted mutator checks when --mutate-changed or --mutate-lines is set."""
     if not args.mutate_changed and not args.mutate_lines:
         return {"status": "NOT_RUN", "reason": "mutation not requested for this run"}
@@ -283,7 +287,8 @@ def check_mutator(root: pathlib.Path, args: argparse.Namespace) -> dict:
         cmd.append("--changed-lines")
         if args.base:
             cmd.extend(["--base", args.base])
-    if args.reuse_coverage:
+    reused_coverage = bool(args.reuse_coverage or crapper_fresh_cov)
+    if reused_coverage:
         cmd.append("--use-existing-coverage")
     if args.no_cache:
         cmd.append("--no-cache")
@@ -300,6 +305,7 @@ def check_mutator(root: pathlib.Path, args: argparse.Namespace) -> dict:
     return {
         "status": "PASS" if ok else "FAIL",
         "rc": rc,
+        "reused_coverage": reused_coverage,
         "killed": summary.get("executed_killed"),
         "survived": summary.get("executed_survived"),
         "timeout": summary.get("executed_timeout"),
@@ -356,8 +362,12 @@ def main(argv: list[str] | None = None) -> int:
         "bouncer": check_bouncer(root, args),
         "crapper": check_crapper(root, args),
         "dryer": check_dryer(root, args),
-        "mutator": check_mutator(root, args),
     }
+    crapper_fresh_cov = (
+        checks["crapper"]["status"] not in ("NOT_RUN", "INCOMPLETE")
+        and not checks["crapper"].get("stale_coverage")
+    )
+    checks["mutator"] = check_mutator(root, args, crapper_fresh_cov=crapper_fresh_cov)
     mutation_requested = bool(args.mutate_changed or args.mutate_lines)
     overall = compute_overall(checks, mutation_requested)
     print(json.dumps({"overall": overall, "checks": checks}, indent=2, ensure_ascii=False))

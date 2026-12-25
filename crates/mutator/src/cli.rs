@@ -17,6 +17,7 @@ use crate::engine::{
     mutate_file_cached_with_context, restore_backups, scan_file_cached_with_history,
     scan_file_resolved_with_history, select_sites,
 };
+use crate::killer_cache::{KillContext, KillerCache, RunnerKey, runner_fingerprint};
 use crate::metrics::{HistoryIndex, source_key_resolved};
 use crate::model::{FormResult, History, MutateSite, RunResult, ScanFileData, Site, SkippedFile};
 use crate::path_util::{resolve_path, to_posix};
@@ -872,6 +873,10 @@ fn effective_lines<'a>(
 /// Abstraction for CLI execution dependencies (`crapper` coverage + engine).
 pub trait CliProvider: DiscoverProvider + EngineProvider {
     fn run_coverage(&self, root: &Path, files: &[PathBuf]) -> i32;
+    fn run_coverage_scoped(&self, root: &Path, files: &[PathBuf], scoped: bool) -> i32 {
+        let _ = scoped;
+        self.run_coverage(root, files)
+    }
     fn covered_lines(&self, root: &Path, path: &Path, language: &str) -> Option<HashSet<usize>>;
 }
 
@@ -912,7 +917,11 @@ fn prepare_coverage<P: CliProvider>(
         }
         return 0;
     }
-    provider.run_coverage(root, files)
+    let scoped = options.changed
+        || options.changed_lines
+        || options.lines.is_some()
+        || !options.positionals.is_empty();
+    provider.run_coverage_scoped(root, files, scoped)
 }
 
 fn coverage_for<P: CliProvider>(
@@ -1399,8 +1408,10 @@ fn mutate_single_file<P: CliProvider + Sync>(
     history_index: &HistoryIndex,
     empty_history: &History,
     worker_ctx: &mut WorkerContext,
+    killer_cache: Option<&mut KillerCache>,
     provider: &P,
     active_keys: &mut HashSet<String>,
+    active_file_keys: &mut HashSet<String>,
     misses: &mut Vec<(String, CachedSites)>,
     acc: &mut MutateAccumulator,
 ) {
@@ -1448,9 +1459,13 @@ fn mutate_single_file<P: CliProvider + Sync>(
         history,
         lookup.cached_sites,
         worker_ctx,
+        killer_cache,
         provider,
     );
     active_keys.insert(lookup.canonical_key.clone());
+    if !result.path.is_empty() {
+        active_file_keys.insert(result.path.clone());
+    }
     push_cache_miss(session, lookup, &result, misses);
     record_result(result, options.json, eff_lines.as_deref(), acc);
 }
@@ -1595,6 +1610,7 @@ struct BatchScanCtx<'a, P> {
 fn build_single_batch_target<P: CliProvider + Sync>(
     ctx: &BatchScanCtx<'_, P>,
     manifests: &mut ManifestStampCache,
+    killer_cache: &mut Option<KillerCache>,
     path: &Path,
 ) -> Option<BatchProbeTarget> {
     let language = ctx.provider.language_of(path)?;
@@ -1614,7 +1630,25 @@ fn build_single_batch_target<P: CliProvider + Sync>(
     let history = ctx.history_index.get(file_key).unwrap_or(ctx.empty_history);
     let digests = ctx.provider.form_digests(&source, path, ctx.root);
     let eff_lines = effective_lines(ctx.options.lines.as_ref(), Some(file_key), ctx.changed_lines);
-    let selected = select_sites(&found, &covered, history, &digests, ctx.options.mutate_all, eff_lines.as_deref());
+    let mut selected = select_sites(&found, &covered, history, &digests, ctx.options.mutate_all, eff_lines.as_deref());
+    if let Some(cache) = killer_cache.as_mut()
+        && !selected.is_empty()
+    {
+        let runner_fp = runner_fingerprint(&RunnerKey {
+            language,
+            test_command: ctx.options.test_command.as_deref(),
+            xcode_scheme: ctx.options.xcode_scheme.as_deref(),
+            xcode_destination: ctx.options.xcode_destination.as_deref(),
+        });
+        let tree_fp = cache.current_tree_fingerprint(ctx.root, path, &source, ctx.provider);
+        let kctx = KillContext {
+            file_key,
+            runner_fp: &runner_fp,
+            digests: &digests,
+            test_tree_fp: tree_fp.as_deref(),
+        };
+        selected = cache.partition_cached_kills(ctx.root, &selected, &kctx).0;
+    }
     (!selected.is_empty()).then(|| BatchProbeTarget {
         rel: file_key.to_string(),
         original,
@@ -1626,14 +1660,15 @@ fn build_single_batch_target<P: CliProvider + Sync>(
 fn collect_batch_probe_targets<P: CliProvider + Sync>(
     ctx: &BatchScanCtx<'_, P>,
     manifests: &mut ManifestStampCache,
+    killer_cache: &mut Option<KillerCache>,
     files: &[PathBuf],
 ) -> Vec<BatchProbeTarget> {
-    if files.len() <= 1 || ctx.options.no_persistent_runner || ctx.options.test_command.is_none() {
+    if files.len() <= 1 || ctx.options.no_persistent_runner || ctx.options.no_schemata {
         return Vec::new();
     }
     files
         .iter()
-        .filter_map(|path| build_single_batch_target(ctx, manifests, path))
+        .filter_map(|path| build_single_batch_target(ctx, manifests, killer_cache, path))
         .collect()
 }
 
@@ -1645,6 +1680,7 @@ fn mutate_files<P: CliProvider + Sync>(
     provider: &P,
 ) -> i32 {
     let mut session = CacheSession::open(should_bypass_site_cache(options, files.len()), root);
+    let mut killer_cache = (!options.no_cache && !options.mutate_all).then(|| KillerCache::load(root));
     let mut manifests = ManifestStampCache::new();
     let runner = CommandRunner::new(options.verbose);
     let mut baselines = BaselineCache::new();
@@ -1662,7 +1698,7 @@ fn mutate_files<P: CliProvider + Sync>(
             empty_history: &empty_history,
             provider,
         };
-        let targets = collect_batch_probe_targets(&scan_ctx, &mut manifests, files);
+        let targets = collect_batch_probe_targets(&scan_ctx, &mut manifests, &mut killer_cache, files);
         if targets.len() > 1 {
             worker_ctx.set_batch_probe_targets(targets);
         }
@@ -1670,6 +1706,7 @@ fn mutate_files<P: CliProvider + Sync>(
     let mut acc = MutateAccumulator::default();
     let mut misses = Vec::new();
     let mut active_keys = HashSet::with_capacity(files.len());
+    let mut active_file_keys = HashSet::with_capacity(files.len());
 
     for path in files {
         mutate_single_file(
@@ -1684,14 +1721,19 @@ fn mutate_files<P: CliProvider + Sync>(
             &history_index,
             &empty_history,
             &mut worker_ctx,
+            killer_cache.as_mut(),
             provider,
             &mut active_keys,
+            &mut active_file_keys,
             &mut misses,
             &mut acc,
         );
     }
 
     session.save_misses(misses, &active_keys);
+    if let Some(cache) = killer_cache.as_mut() {
+        cache.flush(root, &active_file_keys);
+    }
     let mut seen_written = HashSet::with_capacity(acc.written.len());
     acc.written.retain(|path| seen_written.insert(path.clone()));
     emit_mutate_output(options, &acc);
@@ -2512,5 +2554,172 @@ mod tests {
         assert!(help.contains("--isolate"));
         assert!(help.contains("--no-schemata"));
         assert!(help.contains("--full-graph"));
+    }
+
+    #[test]
+    fn prepare_coverage_passes_scoped_flag_for_targeted_runs() {
+        struct ScopedRecorder(std::sync::Mutex<Vec<bool>>);
+        impl DiscoverProvider for ScopedRecorder {
+            fn language_of(&self, _: &Path) -> Option<&'static str> {
+                None
+            }
+            fn is_test_filename(&self, _: &str) -> bool {
+                false
+            }
+            fn skip_dirs(&self) -> &[&str] {
+                &[]
+            }
+            fn test_dirs(&self) -> &[&str] {
+                &[]
+            }
+        }
+        impl EngineProvider for ScopedRecorder {
+            fn sites_in_file(&self, _: &str, _: &Path, _: &Path, _: &str) -> Vec<Site> {
+                Vec::new()
+            }
+            fn form_digests(&self, _: &str, _: &Path, _: &Path) -> HashMap<(String, String), String> {
+                HashMap::new()
+            }
+            fn form_spans(&self, _: &str, _: &Path, _: &Path) -> crate::engine::FormSpanMap {
+                HashMap::new()
+            }
+            fn test_plan(&self, root: &Path, _: &Path, _: &str, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> (crate::runner::Command, PathBuf) {
+                (crate::runner::Command::Argv(vec!["true".into()]), root.to_path_buf())
+            }
+        }
+        impl CliProvider for ScopedRecorder {
+            fn run_coverage(&self, _: &Path, _: &[PathBuf]) -> i32 {
+                self.0.lock().unwrap().push(false);
+                0
+            }
+            fn run_coverage_scoped(&self, _: &Path, _: &[PathBuf], scoped: bool) -> i32 {
+                self.0.lock().unwrap().push(scoped);
+                0
+            }
+            fn covered_lines(&self, _: &Path, _: &Path, _: &str) -> Option<HashSet<usize>> {
+                None
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("mutator_scoped_flag_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let rec = ScopedRecorder(std::sync::Mutex::new(Vec::new()));
+
+        prepare_coverage(&Options::default(), &root, &[], &rec);
+        prepare_coverage(&Options { changed: true, ..Default::default() }, &root, &[], &rec);
+        prepare_coverage(&Options { changed_lines: true, ..Default::default() }, &root, &[], &rec);
+        prepare_coverage(&Options { lines: Some(HashSet::from([1])), ..Default::default() }, &root, &[], &rec);
+        prepare_coverage(&Options { positionals: vec!["src/a.rs".into()], ..Default::default() }, &root, &[], &rec);
+
+        assert_eq!(*rec.0.lock().unwrap(), vec![false, true, true, true, true]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_batch_probe_targets_allows_default_js_runs_and_respects_no_schemata() {
+        struct TsProv;
+        impl DiscoverProvider for TsProv {
+            fn language_of(&self, p: &Path) -> Option<&'static str> {
+                (p.extension().and_then(|e| e.to_str()) == Some("ts")).then_some("typescript")
+            }
+            fn is_test_filename(&self, _: &str) -> bool {
+                false
+            }
+            fn skip_dirs(&self) -> &[&str] {
+                &["node_modules", "target"]
+            }
+            fn test_dirs(&self) -> &[&str] {
+                &["tests"]
+            }
+        }
+        impl EngineProvider for TsProv {
+            fn sites_in_file(&self, _: &str, _: &Path, _: &Path, fk: &str) -> Vec<Site> {
+                vec![Site {
+                    file: fk.into(),
+                    namespace: fk.into(),
+                    form_id: "defn/f".into(),
+                    name: "f".into(),
+                    line: 1,
+                    start: 0,
+                    end: 1,
+                    original: "+".into(),
+                    mutant: "-".into(),
+                    category: "arithmetic".into(),
+                    mutation_id: format!("id_{fk}"),
+                    anchor_line: 1,
+                }]
+            }
+            fn form_digests(&self, _: &str, _: &Path, _: &Path) -> HashMap<(String, String), String> {
+                HashMap::new()
+            }
+            fn form_spans(&self, _: &str, _: &Path, _: &Path) -> crate::engine::FormSpanMap {
+                HashMap::new()
+            }
+            fn test_plan(&self, root: &Path, _: &Path, _: &str, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> (crate::runner::Command, PathBuf) {
+                (crate::runner::Command::Argv(vec!["true".into()]), root.to_path_buf())
+            }
+        }
+        impl CliProvider for TsProv {
+            fn run_coverage(&self, _: &Path, _: &[PathBuf]) -> i32 {
+                0
+            }
+            fn covered_lines(&self, _: &Path, _: &Path, _: &str) -> Option<HashSet<usize>> {
+                None
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("mutator_batch_default_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let a = root.join("src").join("a.ts");
+        let b = root.join("src").join("b.ts");
+        std::fs::write(&a, "export const f = (x: number) => x + 1;\n").unwrap();
+        std::fs::write(&b, "export const f = (x: number) => x + 2;\n").unwrap();
+        let files = vec![a, b];
+
+        let session = CacheSession::open(true, &root);
+        let history_index = HistoryIndex::default();
+        let empty_history = History::default();
+        let mut manifests = ManifestStampCache::new();
+        let mut kc = None;
+
+        let default_opts = Options {
+            no_coverage: true,
+            ..Options::default()
+        };
+        let ctx_default = BatchScanCtx {
+            options: &default_opts,
+            root: &root,
+            changed_lines: None,
+            session: &session,
+            history_index: &history_index,
+            empty_history: &empty_history,
+            provider: &TsProv,
+        };
+        let targets = collect_batch_probe_targets(&ctx_default, &mut manifests, &mut kc, &files);
+        assert_eq!(targets.len(), 2);
+
+        let no_schemata_opts = Options {
+            no_coverage: true,
+            no_schemata: true,
+            ..Options::default()
+        };
+        let ctx_disabled = BatchScanCtx {
+            options: &no_schemata_opts,
+            ..ctx_default
+        };
+        assert!(collect_batch_probe_targets(&ctx_disabled, &mut manifests, &mut kc, &files).is_empty());
+
+        let no_persist_opts = Options {
+            no_coverage: true,
+            no_persistent_runner: true,
+            ..Options::default()
+        };
+        let ctx_no_persist = BatchScanCtx {
+            options: &no_persist_opts,
+            ..ctx_default
+        };
+        assert!(collect_batch_probe_targets(&ctx_no_persist, &mut manifests, &mut kc, &files).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

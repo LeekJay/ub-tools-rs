@@ -346,6 +346,10 @@ impl CliProvider for CrapperBridge {
         crapper_lib::runners::run_coverage(root, files, None)
     }
 
+    fn run_coverage_scoped(&self, root: &Path, files: &[PathBuf], scoped: bool) -> i32 {
+        crapper_lib::runners::run_coverage_scoped(root, files, None, scoped)
+    }
+
     fn covered_lines(&self, root: &Path, path: &Path, language: &str) -> Option<HashSet<usize>> {
         let resolved_root = resolve_path(root);
         let source_posix = to_posix(&resolve_path(path));
@@ -510,6 +514,16 @@ mod tests {
         ]);
         assert_eq!(baseline_fail, 2);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crapper_bridge_forwards_scoped_coverage_with_empty_files() {
+        let root = std::env::temp_dir().join(format!("mutator_scoped_cov_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bridge = CrapperBridge::new();
+        assert_eq!(bridge.run_coverage_scoped(&root, &[], true), 0);
+        assert_eq!(bridge.run_coverage_scoped(&root, &[], false), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

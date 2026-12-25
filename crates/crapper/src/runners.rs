@@ -167,7 +167,7 @@ pub fn which_program(name: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn run_shell(command: &ShellCommand, cwd: &Path) -> i32 {
+fn run_shell_with_env(command: &ShellCommand, cwd: &Path, env: &[(&str, &str)]) -> i32 {
     warn(&format!("+ ({}) {}", cwd.display(), show_command(command)));
     let status = match command {
         ShellCommand::Shell(text) => {
@@ -185,6 +185,9 @@ pub fn run_shell(command: &ShellCommand, cwd: &Path) -> i32 {
                 c
             };
             cmd.current_dir(cwd);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
             ub_runtime::apply_child_priority(&mut cmd);
             cmd.status()
         }
@@ -192,7 +195,11 @@ pub fn run_shell(command: &ShellCommand, cwd: &Path) -> i32 {
             let Some((program, rest)) = args.split_first() else {
                 return 127;
             };
-            build_command(program, rest, cwd).status()
+            let mut cmd = build_command(program, rest, cwd);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            cmd.status()
         }
     };
     match status {
@@ -202,6 +209,10 @@ pub fn run_shell(command: &ShellCommand, cwd: &Path) -> i32 {
             127
         }
     }
+}
+
+pub fn run_shell(command: &ShellCommand, cwd: &Path) -> i32 {
+    run_shell_with_env(command, cwd, &[])
 }
 
 pub fn nearest_marker(start: &Path, marker: &str, stop: &Path) -> Option<PathBuf> {
@@ -1360,6 +1371,20 @@ fn cover_python(root: &Path, files: &[PathBuf]) {
     }
 }
 
+fn resolve_rust_build_jobs(
+    cargo_jobs: Option<&str>,
+    ub_jobs: Option<&str>,
+    cores: usize,
+) -> Option<String> {
+    if cargo_jobs.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    if ub_jobs.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    Some((cores / 2).clamp(1, 2).to_string())
+}
+
 fn cover_rust(root: &Path, files: &[PathBuf]) {
     let modules = rust_modules(root, files);
     if modules.is_empty() {
@@ -1369,15 +1394,28 @@ fn cover_rust(root: &Path, files: &[PathBuf]) {
     let Some(kind) = rust_kind() else {
         return;
     };
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let jobs = resolve_rust_build_jobs(
+        std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
+        std::env::var("UB_TOOLS_RUST_BUILD_JOBS").ok().as_deref(),
+        cores,
+    );
+    let env_storage: Vec<(&str, &str)> = jobs
+        .as_deref()
+        .map(|v| vec![("CARGO_BUILD_JOBS", v)])
+        .unwrap_or_default();
     for module in modules {
         let report = coverage_report(root, &module, "rust");
         if let Some(parent) = report.parent() {
             let _ = fs::create_dir_all(parent);
         }
         remove_file(&report);
-        let code = run_shell(
+        let code = run_shell_with_env(
             &ShellCommand::Args(rust_coverage_command(kind, &report)),
             &module,
+            &env_storage,
         );
         if code != 0 {
             warn(&format!(
@@ -1505,7 +1543,7 @@ pub fn run_coverage(root: &Path, files: &[PathBuf], command: Option<&str>) -> i3
     run_coverage_scoped(root, files, command, false)
 }
 
-pub(crate) fn run_coverage_scoped(
+pub fn run_coverage_scoped(
     root: &Path,
     files: &[PathBuf],
     command: Option<&str>,
@@ -1632,5 +1670,19 @@ mod tests {
         assert!(cmd.contains(&"--passWithNoTests".to_string()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_rust_build_jobs_cap_and_respects_overrides() {
+        assert_eq!(resolve_rust_build_jobs(None, None, 1), Some("1".into()));
+        assert_eq!(resolve_rust_build_jobs(None, None, 2), Some("1".into()));
+        assert_eq!(resolve_rust_build_jobs(None, None, 4), Some("2".into()));
+        assert_eq!(resolve_rust_build_jobs(None, None, 16), Some("2".into()));
+        assert_eq!(resolve_rust_build_jobs(Some("3"), None, 16), None);
+        assert_eq!(resolve_rust_build_jobs(None, Some("4"), 16), None);
+        assert_eq!(
+            resolve_rust_build_jobs(Some("  "), Some(""), 16),
+            Some("2".into())
+        );
     }
 }

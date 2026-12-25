@@ -11,6 +11,7 @@ pub mod edn;
 pub mod engine;
 pub mod functions;
 pub mod import_graph;
+pub mod killer_cache;
 pub mod metrics;
 pub mod model;
 pub(crate) mod overlay;
