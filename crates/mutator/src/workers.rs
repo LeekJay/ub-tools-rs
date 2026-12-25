@@ -2216,4 +2216,131 @@ export async function createVitest(_mode, _cli, overrides) {{
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn dispatch_python_and_rust_fall_back_when_disabled_or_unavailable() {
+        struct PersistentStub;
+        impl Runner for PersistentStub {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn allows_persistent_sessions(&self) -> bool {
+                true
+            }
+            fn run(&self, _cmd: &Command, _cwd: &Path, _timeout: Option<f64>) -> crate::runner::CommandResult {
+                crate::runner::CommandResult {
+                    code: 0,
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: String::new(),
+                }
+            }
+        }
+        struct NonPersistentStub;
+        impl Runner for NonPersistentStub {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn run(&self, _cmd: &Command, _cwd: &Path, _timeout: Option<f64>) -> crate::runner::CommandResult {
+                crate::runner::CommandResult {
+                    code: 0,
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: String::new(),
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("mutator_dispatch_fb_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let py_src = root.join("demo.py");
+        let py_orig = b"def f(x):\n    return x + 1\n";
+        std::fs::write(&py_src, py_orig).unwrap();
+        let rs_src = root.join("lib.rs");
+        let rs_orig = b"pub fn f(x: i32) -> i32 { x + 1 }\n";
+        std::fs::write(&rs_src, rs_orig).unwrap();
+        let py_site = Site {
+            file: "demo.py".into(),
+            namespace: "demo".into(),
+            form_id: "defn/f".into(),
+            name: "f".into(),
+            line: 2,
+            start: 23,
+            end: 24,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "py_m1".into(),
+            anchor_line: 2,
+        };
+        let rs_site = Site {
+            file: "lib.rs".into(),
+            namespace: "lib".into(),
+            form_id: "defn/f".into(),
+            name: "f".into(),
+            line: 1,
+            start: 28,
+            end: 29,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "rs_m1".into(),
+            anchor_line: 1,
+        };
+        let importers = HashSet::new();
+        let mut baselines = BaselineCache::new();
+        let mut ctx = WorkerContext::new();
+        let shell_cmd = Command::Shell("true".into());
+
+        for (plan, source, key, lang, orig, site, runner_is_persistent, mode) in [
+            (
+                TestPlan::PythonPersistent { command: shell_cmd.clone(), cwd: root.clone() },
+                &py_src, "demo.py", "python", py_orig.as_slice(), std::slice::from_ref(&py_site), false, SchemataMode::Auto,
+            ),
+            (
+                TestPlan::PythonPersistent { command: shell_cmd.clone(), cwd: root.clone() },
+                &py_src, "demo.py", "python", py_orig.as_slice(), std::slice::from_ref(&py_site), true, SchemataMode::Disabled,
+            ),
+            (
+                TestPlan::PythonPersistent { command: shell_cmd.clone(), cwd: root.clone() },
+                &py_src, "demo.py", "python", py_orig.as_slice(), std::slice::from_ref(&py_site), true, SchemataMode::Auto,
+            ),
+            (
+                TestPlan::RustSchemata { command: shell_cmd.clone(), cwd: root.clone() },
+                &rs_src, "lib.rs", "rust", rs_orig.as_slice(), std::slice::from_ref(&rs_site), false, SchemataMode::Auto,
+            ),
+            (
+                TestPlan::RustSchemata { command: shell_cmd, cwd: root.clone() },
+                &rs_src, "lib.rs", "rust", rs_orig.as_slice(), std::slice::from_ref(&rs_site), true, SchemataMode::Disabled,
+            ),
+        ] {
+            let req = FileExecutionRequest {
+                root: &root,
+                source,
+                file_key: key,
+                language: lang,
+                original: orig,
+                selected: site,
+                plan: &plan,
+                importers: &importers,
+                tiered_specs: None,
+                full_graph: false,
+                timeout_policy: TimeoutPolicy::default(),
+                max_workers: Some(1),
+                schemata_mode: mode,
+                checkpoint: None,
+            };
+            let out = if runner_is_persistent {
+                execute_file_plan(&req, &PersistentStub, &mut baselines, &mut ctx)
+            } else {
+                execute_file_plan(&req, &NonPersistentStub, &mut baselines, &mut ctx)
+            };
+            assert!(
+                matches!(out, PlanExecutionOutcome::Completed { ref outcomes, .. } if outcomes.values().next().map(String::as_str) == Some("survived")),
+                "expected clean subprocess fallback for {key}/{mode:?}/{runner_is_persistent}, got {out:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

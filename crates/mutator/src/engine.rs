@@ -619,18 +619,7 @@ pub fn mutate_file_with_history<R: Runner + Sync, E: EngineProvider>(
     history: &History,
     provider: &E,
 ) -> RunResult {
-    mutate_file_impl(
-        path,
-        root,
-        runner,
-        opts,
-        baselines,
-        Some(history),
-        None,
-        None,
-        None,
-        provider,
-    )
+    mutate_file_cached_with_history(path, root, runner, opts, baselines, history, None, provider)
 }
 
 /// Mutate one file and write its namespaces into `.metrics/mutate`.

@@ -1345,15 +1345,37 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
   assert.equal(rt.__MUTATOR_INFECT__, undefined);
 
   const provided = [];
+  const projProvided = [];
   const fakeV = {
     provide(k, v) { provided.push([k, v]); },
-    projects: [],
+    projects: [{ provide(k, v) { projProvided.push([k, v]); } }],
   };
-  provideActiveMutant(fakeV, 0, false, [4, 7]);
+  provideActiveMutant(fakeV, { id: 9, ids: [4, 7] }, false);
+  assert.equal(globalThis.__MUTATOR_ACTIVE__, 0);
   assert.deepEqual(Array.from(globalThis.__MUTATOR_ACTIVE_SET__), [4, 7]);
   assert.deepEqual(provided.find(([k]) => k === '__mutator_active_ids__')[1], [4, 7]);
-  provideActiveMutant(fakeV, 0, false, []);
+  assert.deepEqual(projProvided.find(([k]) => k === '__mutator_active_ids__')[1], [4, 7]);
+  provideActiveMutant(fakeV, [8, 0, -1], true);
+  assert.deepEqual(Array.from(globalThis.__MUTATOR_ACTIVE_SET__), [8]);
+  provideActiveMutant(fakeV, 5, false);
+  assert.equal(globalThis.__MUTATOR_ACTIVE__, 5);
   assert.equal(globalThis.__MUTATOR_ACTIVE_SET__, undefined);
+
+  // Set and plain-object lookup map forms in syncActiveMutantGlobal
+  const setRt = { __vitest_worker__: { providedContext: { __mutator_active_ids__: new Set([11]) } } };
+  syncActiveMutantGlobal(setRt);
+  assert.ok(setRt.__MUTATOR_ACTIVE_SET__ instanceof Set);
+  assert.equal(setRt.__MUTATOR_ACTIVE_SET__.has(11), true);
+  const objRt = { __vitest_worker__: { providedContext: { __mutator_active_ids__: { 12: true } } } };
+  syncActiveMutantGlobal(objRt);
+  assert.equal(objRt.__MUTATOR_ACTIVE_SET__[12], true);
+
+  const emptyRt = { __vitest_worker__: { providedContext: { __mutator_active_ids__: new Set() } } };
+  syncActiveMutantGlobal(emptyRt);
+  assert.equal(emptyRt.__MUTATOR_ACTIVE_SET__, undefined);
+  const emptyObjRt = { __vitest_worker__: { providedContext: { __mutator_active_ids__: {} } } };
+  syncActiveMutantGlobal(emptyObjRt);
+  assert.equal(emptyObjRt.__MUTATOR_ACTIVE_SET__, undefined);
 
   const modDiag = extractSpecDiagnostics([
     {
@@ -1364,15 +1386,26 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
           {
             id: 't1',
             name: 't1',
+            options: { concurrent: true },
             meta: () => ({ __mutHits: [1, 2], __mutInfects: [1], __mutModuleHits: [9], __mutModuleInfects: [9] }),
             diagnostic: () => ({ duration: 5 }),
+          },
+          {
+            name: 'bare',
           },
         ],
       },
     },
+    {
+      moduleId: path.resolve('empty.spec.ts'),
+    },
   ], path.resolve('.'));
+  assert.equal(modDiag[0].hasConcurrent, true);
   assert.deepEqual(modDiag[0].moduleInfects, [9]);
   assert.deepEqual(modDiag[0].tests[0].infects, [1]);
+  assert.equal(modDiag[0].tests[1].id, '');
+  assert.equal(modDiag[0].tests[1].fullName, 'bare');
+  assert.deepEqual(modDiag[1].tests, []);
 
   resetDriverState();
   const readReplies = captureIpc();

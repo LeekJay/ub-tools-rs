@@ -2,12 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use mutator_lib::engine::{EngineProvider, FormSpanMap, MutateOptions, mutate_file_with};
 use mutator_lib::model::Site;
+use mutator_lib::runner::{BaselineCache, Command as RunnerCommand, CommandRunner, PersistentRunnerMode, SchemataMode};
 use mutator_lib::rust_schemata::{
     RustErrorSpan, RustSchemataSiteMode, compile_rust_schemata, compile_rust_schemata_excluding,
     map_error_spans_to_site_ids,
 };
 use mutator_lib::sites::discover_raw;
+use mutator_lib::sources::DiscoverProvider;
 use serde_json::Value;
 
 fn to_sites(source: &str) -> Vec<Site> {
@@ -286,4 +289,141 @@ fn end_to_end_schemata_prune_probe_and_direct_execution_parity() {
     assert_eq!(outcomes.get(&4).copied(), Some("survived"));
 
     let _ = std::fs::remove_dir_all(&crate_dir);
+}
+
+struct StubRustProvider {
+    sites: Vec<Site>,
+}
+
+impl DiscoverProvider for StubRustProvider {
+    fn language_of(&self, path: &Path) -> Option<&'static str> {
+        (path.extension().and_then(|e| e.to_str()) == Some("rs")).then_some("rust")
+    }
+
+    fn is_test_filename(&self, _file_name: &str) -> bool {
+        false
+    }
+
+    fn skip_dirs(&self) -> &[&str] {
+        &["target"]
+    }
+
+    fn test_dirs(&self) -> &[&str] {
+        &["tests"]
+    }
+}
+
+impl EngineProvider for StubRustProvider {
+    fn sites_in_file(&self, _source: &str, _path: &Path, _root: &Path, _file_key: &str) -> Vec<Site> {
+        self.sites.clone()
+    }
+
+    fn form_digests(
+        &self,
+        _source: &str,
+        _path: &Path,
+        _root: &Path,
+    ) -> HashMap<(String, String), String> {
+        HashMap::from([(("demo".to_string(), "fn/f0".to_string()), "digest".to_string())])
+    }
+
+    fn form_spans(&self, _source: &str, _path: &Path, _root: &Path) -> FormSpanMap {
+        HashMap::from([(
+            ("demo".to_string(), "fn/f0".to_string()),
+            (1, 20, "f0".to_string(), false),
+        )])
+    }
+
+    fn test_plan(
+        &self,
+        root: &Path,
+        _source: &Path,
+        _language: &str,
+        _override_cmd: Option<&str>,
+        _xcode_scheme: Option<&str>,
+        _xcode_destination: Option<&str>,
+    ) -> (RunnerCommand, PathBuf) {
+        (
+            RunnerCommand::Argv(vec!["cargo".to_string(), "test".to_string()]),
+            root.to_path_buf(),
+        )
+    }
+}
+
+#[test]
+fn ignores_non_test_bin_artifact_in_lib_and_bin_crate() {
+    let crate_dir = std::env::temp_dir().join(format!(
+        "ub-rust-lib-and-bin-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(crate_dir.join("src")).expect("create src");
+    std::fs::create_dir_all(crate_dir.join("tests")).expect("create tests");
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"lib_and_bin_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[lib]\nname = \"lib_and_bin_demo\"\npath = \"src/lib.rs\"\n",
+            "[[bin]]\nname = \"bad_bin\"\npath = \"src/main.rs\"\n",
+        ),
+    )
+    .expect("write Cargo.toml");
+    let lib_source = concat!(
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        "pub fn gt_check(x: i32) -> bool { x > 0 }\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    use super::*;\n",
+        "    #[test]\n",
+        "    fn checks() {\n",
+        "        assert_eq!(add(2, 3), 5);\n",
+        "        assert!(gt_check(5));\n",
+        "    }\n",
+        "}\n",
+    );
+    let lib_rs = crate_dir.join("src").join("lib.rs");
+    std::fs::write(&lib_rs, lib_source).expect("write lib.rs");
+    std::fs::write(
+        crate_dir.join("src").join("main.rs"),
+        "fn main() { if std::env::args().any(|a| a == \"--test-threads=1\") { std::process::exit(1); } }\n",
+    )
+    .expect("write main.rs");
+    std::fs::write(
+        crate_dir.join("tests").join("uses_bin.rs"),
+        "#[test]\nfn bin_exists() { assert!(!env!(\"CARGO_BIN_EXE_bad_bin\").is_empty()); }\n",
+    )
+    .expect("write integration test");
+
+    let all_sites = to_sites(lib_source);
+    let add_site = find_site(&all_sites, 1, "+").clone();
+    let gt_site = find_site(&all_sites, 2, ">").clone();
+    let add_id = add_site.mutation_id.clone();
+    let gt_id = gt_site.mutation_id.clone();
+    let provider = StubRustProvider {
+        sites: vec![add_site, gt_site],
+    };
+    let opts = MutateOptions {
+        covered_lines: None,
+        ignore_coverage: true,
+        mutate_all: true,
+        lines: None,
+        test_command: None,
+        timeout_factor: 10.0,
+        timeout_cap: None,
+        persistent_mode: PersistentRunnerMode::Auto,
+        schemata_mode: SchemataMode::Auto,
+        full_graph: false,
+        mutation_warning: 0,
+        max_workers: Some(1),
+        xcode_scheme: None,
+        xcode_destination: None,
+        no_metrics: true,
+    };
+    let mut baselines = BaselineCache::new();
+    let runner = CommandRunner::new(false);
+    let res = mutate_file_with(&lib_rs, &crate_dir, &runner, &opts, &mut baselines, &provider);
+
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    assert!(!res.baseline_failed, "unexpected baseline failure: {}", res.baseline_message);
+    assert_eq!(res.statuses.get(&add_id).map(String::as_str), Some("killed"));
+    assert_eq!(res.statuses.get(&gt_id).map(String::as_str), Some("survived"));
 }

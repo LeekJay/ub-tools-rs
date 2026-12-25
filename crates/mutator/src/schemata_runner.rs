@@ -841,20 +841,20 @@ fn outcome_from_vitest(
     }
 }
 
-fn survived_fallback_outcome() -> SiteRunOutcome {
+fn zero_sec_survived(label: &'static str) -> SiteRunOutcome {
     SiteRunOutcome {
         status: "survived".to_string(),
-        label: "SURVIVED",
+        label,
         seconds: 0.0,
     }
 }
 
+fn survived_fallback_outcome() -> SiteRunOutcome {
+    zero_sec_survived("SURVIVED")
+}
+
 fn no_infection_outcome() -> SiteRunOutcome {
-    SiteRunOutcome {
-        status: "survived".to_string(),
-        label: "SURVIVED (no-infection)",
-        seconds: 0.0,
-    }
+    zero_sec_survived("SURVIVED (no-infection)")
 }
 
 fn resolve_subprocess_importers(
@@ -1055,6 +1055,63 @@ fn resolve_site_execution_input(
     }
 }
 
+fn close_slot_worker(slot: &mut SlotRuntime) {
+    if let Some(old) = slot.worker.take() {
+        old.worker.close();
+    }
+}
+
+fn record_site_killer<R: Runner>(ctx: &SharedTierCtx<'_, R>, site: &Site, killer: Option<String>) {
+    if let Some(spec) = killer {
+        ctx.killers
+            .lock()
+            .expect("killers lock")
+            .insert(site.mutation_id.clone(), spec);
+    }
+}
+
+struct SlotExecInput<'a> {
+    site: &'a Site,
+    active_id: usize,
+    fallback_patch: Option<&'a str>,
+    route_specs: Option<&'a [RouteSpec]>,
+}
+
+fn finish_slot_run<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    input: SlotExecInput<'_>,
+    run_res: Result<VitestRunOutcome, VitestDriverError>,
+) -> SiteRunOutcome {
+    let Ok(v_out) = run_res else {
+        close_slot_worker(slot);
+        return retry_driver_error_safely(
+            ctx,
+            slot,
+            input.site,
+            input.active_id,
+            input.fallback_patch,
+            input.route_specs,
+        );
+    };
+    let (maybe_out, killer, dirty) = outcome_from_vitest(v_out, ctx.router);
+    if dirty {
+        close_slot_worker(slot);
+    }
+    let Some(out) = maybe_out else {
+        return retry_driver_error_safely(
+            ctx,
+            slot,
+            input.site,
+            input.active_id,
+            input.fallback_patch,
+            input.route_specs,
+        );
+    };
+    record_site_killer(ctx, input.site, killer);
+    out
+}
+
 fn execute_site_on_slot<R: Runner>(
     ctx: &SharedTierCtx<'_, R>,
     slot: &mut SlotRuntime,
@@ -1085,46 +1142,17 @@ fn execute_site_on_slot<R: Runner>(
         ctx.mutant_timeout,
         route_specs,
     );
-    match run_res {
-        Ok(v_out) => {
-            let (maybe_out, killer, dirty) = outcome_from_vitest(v_out, ctx.router);
-            if dirty && let Some(old) = slot.worker.take() {
-                old.worker.close();
-            }
-            match maybe_out {
-                Some(out) => {
-                    if let Some(spec) = killer {
-                        ctx.killers
-                            .lock()
-                            .expect("killers lock")
-                            .insert(site.mutation_id.clone(), spec);
-                    }
-                    out
-                }
-                None => retry_driver_error_safely(
-                    ctx,
-                    slot,
-                    site,
-                    active_id,
-                    fallback_patch.as_deref(),
-                    route_specs,
-                ),
-            }
-        }
-        Err(_) => {
-            if let Some(old) = slot.worker.take() {
-                old.worker.close();
-            }
-            retry_driver_error_safely(
-                ctx,
-                slot,
-                site,
-                active_id,
-                fallback_patch.as_deref(),
-                route_specs,
-            )
-        }
-    }
+    finish_slot_run(
+        ctx,
+        slot,
+        SlotExecInput {
+            site,
+            active_id,
+            fallback_patch: fallback_patch.as_deref(),
+            route_specs,
+        },
+        run_res,
+    )
 }
 
 fn ensure_isolated_slot<R: Runner>(ctx: &SharedTierCtx<'_, R>, slot: &mut SlotRuntime) {
@@ -1582,56 +1610,74 @@ impl TierWorkPlan<'_> {
     }
 }
 
+fn classify_site_for_plan<'a>(
+    work: &mut TierWorkPlan<'a>,
+    packable: &mut Vec<PackedSiteEntry>,
+    item: (usize, usize, &'a Site),
+    sp: &crate::schemata::SchemataSitePlan,
+    router: &CoverageRouter,
+) {
+    let (local_idx, orig_idx, site) = item;
+    if sp.mode == SchemataSiteMode::FallbackInMemory {
+        work.fallbacks.push_back(item);
+        return;
+    }
+    match router.route_for_site(local_idx) {
+        SiteRoute::NotCoveredInTier => {
+            work.skipped.push((orig_idx, site, survived_fallback_outcome()));
+        }
+        SiteRoute::NotInfectedInTier => {
+            work.skipped.push((orig_idx, site, no_infection_outcome()));
+        }
+        SiteRoute::AllInTier => work.single_sch.push_back(item),
+        SiteRoute::Scoped(routed) => packable.push(PackedSiteEntry {
+            local_idx,
+            orig_idx,
+            active_id: sp.site_index,
+            routed,
+        }),
+    }
+}
+
+fn collect_packed_batches<'a>(
+    work: &mut TierWorkPlan<'a>,
+    remaining: &[(usize, &'a Site)],
+    router: &CoverageRouter,
+    packable: Vec<PackedSiteEntry>,
+) {
+    for batch in pack_disjoint_sites(router, packable) {
+        if batch.sites.len() >= 2 {
+            work.packed_batches.push_back(batch);
+        } else if let Some(only) = batch.sites.into_iter().next() {
+            let (_, site) = remaining[only.local_idx];
+            work.single_sch.push_back((only.local_idx, only.orig_idx, site));
+        }
+    }
+}
+
 fn build_tier_work_plan<'a>(
     remaining: &[(usize, &'a Site)],
     plan: &SchemataPlan,
     router: &CoverageRouter,
 ) -> TierWorkPlan<'a> {
-    let mut skipped = Vec::new();
+    let mut work = TierWorkPlan {
+        skipped: Vec::new(),
+        packed_batches: VecDeque::new(),
+        single_sch: VecDeque::new(),
+        fallbacks: VecDeque::new(),
+    };
     let mut packable = Vec::new();
-    let mut single_sch = VecDeque::new();
-    let mut fallbacks = VecDeque::new();
     for (local_idx, &(orig_idx, site)) in remaining.iter().enumerate() {
-        let sp = &plan.site_plans[orig_idx];
-        if sp.mode == SchemataSiteMode::FallbackInMemory {
-            fallbacks.push_back((local_idx, orig_idx, site));
-            continue;
-        }
-        match router.route_for_site(local_idx) {
-            SiteRoute::NotCoveredInTier => {
-                skipped.push((orig_idx, site, survived_fallback_outcome()));
-            }
-            SiteRoute::NotInfectedInTier => {
-                skipped.push((orig_idx, site, no_infection_outcome()));
-            }
-            SiteRoute::AllInTier => {
-                single_sch.push_back((local_idx, orig_idx, site));
-            }
-            SiteRoute::Scoped(routed) => {
-                packable.push(PackedSiteEntry {
-                    local_idx,
-                    orig_idx,
-                    active_id: sp.site_index,
-                    routed,
-                });
-            }
-        }
+        classify_site_for_plan(
+            &mut work,
+            &mut packable,
+            (local_idx, orig_idx, site),
+            &plan.site_plans[orig_idx],
+            router,
+        );
     }
-    let mut packed_batches = VecDeque::new();
-    for batch in pack_disjoint_sites(router, packable) {
-        if batch.sites.len() >= 2 {
-            packed_batches.push_back(batch);
-        } else if let Some(only) = batch.sites.into_iter().next() {
-            let (_, site) = remaining[only.local_idx];
-            single_sch.push_back((only.local_idx, only.orig_idx, site));
-        }
-    }
-    TierWorkPlan {
-        skipped,
-        packed_batches,
-        single_sch,
-        fallbacks,
-    }
+    collect_packed_batches(&mut work, remaining, router, packable);
+    work
 }
 
 fn build_slot_runtimes(

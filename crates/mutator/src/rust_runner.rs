@@ -4,11 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::process::Command as ProcessCommand;
+use std::time::Instant;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,8 +19,8 @@ use crate::overlay::{
 };
 use crate::path_util::{relative_posix, resolve_path};
 use crate::runner::{
-    BaselineCache, Command, CommandResult, Runner, TimeoutPolicy, apply_process_group, nearest,
-    reap_bounded, terminate_process_tree, which_program,
+    BaselineCache, Command, CommandResult, Runner, nearest, run_process_with_timeout,
+    which_program,
 };
 use crate::rust_schemata::{
     RustErrorSpan, RustSchemataPlan, RustSchemataSiteMode, compile_rust_schemata_excluding,
@@ -35,29 +33,61 @@ const ENV_ACTIVE: &str = "UB_MUTATOR_ACTIVE";
 const ENV_PROBE_FILE: &str = "UB_MUTATOR_PROBE_FILE";
 const JSON_STDOUT_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const TEXT_CAPTURE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
-const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
-const NORMAL_DRAIN_LIMIT: Duration = Duration::from_secs(2);
-const POST_KILL_WAIT: Duration = Duration::from_millis(500);
 
-/// Telemetry from a Rust Schemata execution attempt.
+/// Telemetry collected during a Rust Schemata run (fields inspected in unit tests).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RustSchemataStats {
-    pub compile_attempts: usize,
-    pub successful_compiles: usize,
-    pub pruned_sites: usize,
-    pub probe_skipped: usize,
-    pub binaries_built: usize,
+struct RustSchemataStats {
+    #[cfg(test)]
+    compile_attempts: usize,
+    #[cfg(test)]
+    successful_compiles: usize,
+    #[cfg(test)]
+    pruned_sites: usize,
+    #[cfg(test)]
+    probe_skipped: usize,
+    #[cfg(test)]
+    binaries_built: usize,
 }
 
-/// Complete output of [`execute_rust_schemata_plan`], including killer binary mappings for caching.
+impl RustSchemataStats {
+    #[cfg(test)]
+    fn record_compile_attempt(&mut self) {
+        self.compile_attempts += 1;
+    }
+
+    #[cfg(not(test))]
+    fn record_compile_attempt(&mut self) {}
+
+    #[cfg(test)]
+    fn record_compile_ok(&mut self, binaries_built: usize) {
+        self.successful_compiles += 1;
+        self.binaries_built = binaries_built;
+    }
+
+    #[cfg(not(test))]
+    fn record_compile_ok(&mut self, _binaries_built: usize) {}
+
+    #[cfg(test)]
+    fn add_pruned(&mut self, count: usize) {
+        self.pruned_sites += count;
+    }
+
+    #[cfg(not(test))]
+    fn add_pruned(&mut self, _count: usize) {}
+
+    #[cfg(test)]
+    fn set_probe_skipped(&mut self, count: usize) {
+        self.probe_skipped = count;
+    }
+
+    #[cfg(not(test))]
+    fn set_probe_skipped(&mut self, _count: usize) {}
+}
+
+/// Output of [`execute_rust_schemata_plan`].
 #[derive(Debug)]
 pub(crate) struct RustSchemataRunResult {
     pub plan_outcome: PlanExecutionOutcome,
-    /// Map of `mutation_id` -> stable killing test binary identifier (e.g. `"lib"`, `"test:it"`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub killers: HashMap<String, String>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub stats: RustSchemataStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +101,6 @@ struct CompiledTestBinary {
 struct CargoJsonOutput {
     binaries: Vec<CompiledTestBinary>,
     error_spans: Vec<RustErrorSpan>,
-    errors_tail: Vec<String>,
 }
 
 /// Reusable scratch overlay and warm target metadata for a repository/package pair.
@@ -282,166 +311,25 @@ pub(crate) fn detect_package_name(pkg_dir: &Path) -> Option<String> {
     parse_package_name_toml(&text)
 }
 
-struct PipeBuf {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    eof_rx: mpsc::Receiver<()>,
-    handle: std::thread::JoinHandle<()>,
-}
-
-fn capture_pipe(mut reader: std::io::PipeReader, limit: usize) -> PipeBuf {
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let bytes_ref = Arc::clone(&bytes);
-    let (eof_tx, eof_rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut guard = bytes_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    let room = limit.saturating_sub(guard.len());
-                    guard.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        }
-        let _ = eof_tx.send(());
-    });
-    PipeBuf {
-        bytes,
-        eof_rx,
-        handle,
-    }
-}
-
-fn drain_pipe(cap: PipeBuf, child: &mut Child, timed_out: bool) -> String {
-    let drained = if timed_out {
-        !matches!(
-            cap.eof_rx.recv_timeout(PIPE_DRAIN_GRACE),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        )
-    } else if !matches!(
-        cap.eof_rx.recv_timeout(NORMAL_DRAIN_LIMIT),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ) {
-        true
-    } else {
-        terminate_process_tree(child);
-        reap_bounded(child, POST_KILL_WAIT);
-        !matches!(
-            cap.eof_rx.recv_timeout(PIPE_DRAIN_GRACE),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        )
-    };
-    if drained {
-        let _ = cap.handle.join();
-    } else {
-        drop(cap.handle);
-    }
-    let snapshot = cap.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    String::from_utf8_lossy(&snapshot).into_owned()
-}
-
-fn wait_child(child: &mut Child, timeout: Option<f64>) -> (i32, bool) {
-    let Some(secs) = timeout else {
-        let code = child
-            .wait()
-            .ok()
-            .and_then(|s| s.code())
-            .unwrap_or(1);
-        return (code, false);
-    };
-    let deadline = Instant::now() + Duration::from_secs_f64(secs.max(0.0));
-    let mut sleep_ms = 1u64;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return (status.code().unwrap_or(1), false),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    terminate_process_tree(child);
-                    reap_bounded(child, POST_KILL_WAIT);
-                    return (124, true);
-                }
-                std::thread::sleep((deadline.saturating_duration_since(now)).min(Duration::from_millis(sleep_ms)));
-                sleep_ms = (sleep_ms * 2).min(15);
-            }
-            Err(_) => {
-                reap_bounded(child, POST_KILL_WAIT);
-                return (1, false);
-            }
-        }
-    }
-}
-
-fn exec_process_split(
-    mut proc: ProcessCommand,
+fn exec_process_merged(
+    proc: ProcessCommand,
     timeout: Option<f64>,
-) -> (i32, bool, f64, String, String) {
+    output_limit: usize,
+) -> CommandResult {
     let started = Instant::now();
-    let (Ok((out_r, out_w)), Ok((err_r, err_w))) = (std::io::pipe(), std::io::pipe()) else {
-        return (127, false, 0.0, String::new(), "pipe failed".to_string());
-    };
-    proc.stdin(Stdio::null())
-        .stdout(Stdio::from(out_w))
-        .stderr(Stdio::from(err_w));
-    apply_process_group(&mut proc);
-    let mut child = match proc.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            return (127, false, started.elapsed().as_secs_f64(), String::new(), err.to_string());
-        }
-    };
-    drop(proc);
-    let out_cap = capture_pipe(out_r, JSON_STDOUT_LIMIT_BYTES);
-    let err_cap = capture_pipe(err_r, TEXT_CAPTURE_LIMIT_BYTES);
-    let (code, timed_out) = wait_child(&mut child, timeout);
-    let stdout = drain_pipe(out_cap, &mut child, timed_out);
-    let stderr = drain_pipe(err_cap, &mut child, timed_out);
-    (code, timed_out, started.elapsed().as_secs_f64(), stdout, stderr)
-}
-
-fn exec_process_merged(mut proc: ProcessCommand, timeout: Option<f64>) -> CommandResult {
-    let started = Instant::now();
-    let Ok((reader, writer)) = std::io::pipe() else {
-        return CommandResult {
+    match run_process_with_timeout(proc, timeout, output_limit) {
+        Ok((code, timed_out, output)) => CommandResult {
+            code,
+            timed_out,
+            seconds: started.elapsed().as_secs_f64(),
+            output,
+        },
+        Err(err) => CommandResult {
             code: 127,
             timed_out: false,
-            seconds: 0.0,
-            output: "pipe failed".to_string(),
-        };
-    };
-    let Ok(writer_err) = writer.try_clone() else {
-        return CommandResult {
-            code: 127,
-            timed_out: false,
-            seconds: 0.0,
-            output: "pipe clone failed".to_string(),
-        };
-    };
-    proc.stdin(Stdio::null())
-        .stdout(Stdio::from(writer))
-        .stderr(Stdio::from(writer_err));
-    apply_process_group(&mut proc);
-    let mut child = match proc.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            return CommandResult {
-                code: 127,
-                timed_out: false,
-                seconds: started.elapsed().as_secs_f64(),
-                output: err.to_string(),
-            };
-        }
-    };
-    drop(proc);
-    let cap = capture_pipe(reader, TEXT_CAPTURE_LIMIT_BYTES);
-    let (code, timed_out) = wait_child(&mut child, timeout);
-    let output = drain_pipe(cap, &mut child, timed_out);
-    CommandResult {
-        code,
-        timed_out,
-        seconds: started.elapsed().as_secs_f64(),
-        output,
+            seconds: started.elapsed().as_secs_f64(),
+            output: err.to_string(),
+        },
     }
 }
 
@@ -464,21 +352,26 @@ fn span_matches_target(
     path.is_absolute() && relative_posix(path, overlay_root).as_deref() == Some(target_rel_root)
 }
 
+const ARTIFACT_PRIORITY: &[(&str, u8)] = &[
+    ("lib", 0),
+    ("bin", 1),
+    ("proc-macro", 2),
+    ("test", 3),
+];
+
 fn artifact_priority(kinds: &[&str]) -> (u8, &'static str) {
-    if kinds.contains(&"lib") {
-        (0, "lib")
-    } else if kinds.contains(&"bin") {
-        (1, "bin")
-    } else if kinds.contains(&"proc-macro") {
-        (2, "proc-macro")
-    } else if kinds.contains(&"test") {
-        (3, "test")
-    } else {
-        (4, "other")
+    for &(kind, priority) in ARTIFACT_PRIORITY {
+        if kinds.contains(&kind) {
+            return (priority, kind);
+        }
     }
+    (4, "other")
 }
 
 fn parse_artifact(val: &Value) -> Option<CompiledTestBinary> {
+    if val.pointer("/profile/test").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
     let exe = val.get("executable")?.as_str()?;
     let target = val.get("target")?;
     let name = target.get("name").and_then(Value::as_str).unwrap_or("test");
@@ -509,9 +402,6 @@ fn parse_error_message(
 ) {
     if msg.get("level").and_then(Value::as_str) != Some("error") {
         return;
-    }
-    if let Some(rendered) = msg.get("rendered").and_then(Value::as_str) {
-        out.errors_tail.push(rendered.trim_end().to_string());
     }
     let Some(spans) = msg.get("spans").and_then(Value::as_array) else {
         return;
@@ -550,10 +440,14 @@ fn parse_cargo_json(
     let mut seen_exes = HashSet::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
+        let candidate = trimmed
+            .find("{\"reason\":")
+            .map(|i| &trimmed[i..])
+            .unwrap_or(trimmed);
+        if !candidate.starts_with('{') {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(val) = serde_json::from_str::<Value>(candidate) else {
             continue;
         };
         match val.get("reason").and_then(Value::as_str) {
@@ -581,7 +475,7 @@ fn compile_rust_once(
     pool: &ReusableRustPool,
     target_rel_root: &str,
     target_rel_pkg: &str,
-) -> (i32, CargoJsonOutput, String) {
+) -> (i32, CargoJsonOutput) {
     let cwd = pool.overlay_pkg_dir();
     let mut proc = ProcessCommand::new("cargo");
     proc.args(["test", "--no-run", "--message-format=json"]);
@@ -591,9 +485,9 @@ fn compile_rust_once(
     proc.current_dir(&cwd)
         .env("CARGO_TARGET_DIR", &pool.target_dir)
         .env("CARGO_BUILD_JOBS", pool.build_jobs.to_string());
-    let (code, _timed_out, _secs, stdout, stderr) = exec_process_split(proc, None);
-    let parsed = parse_cargo_json(&stdout, target_rel_root, target_rel_pkg, &pool.overlay_dir);
-    (code, parsed, stderr)
+    let res = exec_process_merged(proc, None, JSON_STDOUT_LIMIT_BYTES);
+    let parsed = parse_cargo_json(&res.output, target_rel_root, target_rel_pkg, &pool.overlay_dir);
+    (res.code, parsed)
 }
 
 fn run_binary_direct(
@@ -615,7 +509,7 @@ fn run_binary_direct(
             proc.env_remove(ENV_PROBE_FILE);
         }
     }
-    exec_process_merged(proc, timeout)
+    exec_process_merged(proc, timeout, TEXT_CAPTURE_LIMIT_BYTES)
 }
 
 struct CompileLoopOutcome {
@@ -660,11 +554,10 @@ fn compile_with_pruning(
                 binaries: Vec::new(),
             };
         }
-        let (code, parsed, _stderr) = compile_rust_once(pool, target.rel_root, target.rel_pkg);
-        stats.compile_attempts += 1;
+        let (code, parsed) = compile_rust_once(pool, target.rel_root, target.rel_pkg);
+        stats.record_compile_attempt();
         if code == 0 && !parsed.binaries.is_empty() {
-            stats.successful_compiles += 1;
-            stats.binaries_built = parsed.binaries.len();
+            stats.record_compile_ok(parsed.binaries.len());
             return CompileLoopOutcome {
                 plan: last_plan,
                 binaries: parsed.binaries,
@@ -677,7 +570,7 @@ fn compile_with_pruning(
         if new_excludes.is_empty() || attempt == MAX_PRUNE_RETRIES {
             break;
         }
-        stats.pruned_sites += new_excludes.len();
+        stats.add_pruned(new_excludes.len());
         last_plan =
             compile_rust_schemata_excluding(target.source_str, target.selected, &excluded_ids);
     }
@@ -903,7 +796,7 @@ impl<R: Runner + Sync> Runner for FallbackRunner<'_, R> {
         proc.current_dir(cwd)
             .env("CARGO_TARGET_DIR", self.target_dir)
             .env("CARGO_BUILD_JOBS", self.build_jobs.to_string());
-        exec_process_merged(proc, timeout)
+        exec_process_merged(proc, timeout, TEXT_CAPTURE_LIMIT_BYTES)
     }
 }
 
@@ -981,14 +874,131 @@ fn fallback_all<R: Runner + Sync>(
     runner: &R,
     baselines: &mut BaselineCache,
     fb: &FallbackTarget<'_>,
-    stats: RustSchemataStats,
-) -> RustSchemataRunResult {
-    let plan_outcome = run_fallback_sites(req, req.selected.to_vec(), runner, baselines, fb);
-    RustSchemataRunResult {
-        plan_outcome,
-        killers: HashMap::new(),
-        stats,
+) -> PlanExecutionOutcome {
+    run_fallback_sites(req, req.selected.to_vec(), runner, baselines, fb)
+}
+
+fn prepare_schemata_context<'a>(
+    req: &'a FileExecutionRequest<'a>,
+    cwd: &Path,
+) -> Option<(PathBuf, PathBuf, String, String, &'a str)> {
+    let source_str = std::str::from_utf8(req.original).ok()?;
+    let (root_resolved, pkg_dir, relative, target_rel_pkg) =
+        resolve_target_paths(req.root, req.source, cwd)?;
+    Some((root_resolved, pkg_dir, relative, target_rel_pkg, source_str))
+}
+
+fn collect_fallback_sites(plan: &RustSchemataPlan, selected: &[Site]) -> Vec<Site> {
+    plan.site_plans
+        .iter()
+        .zip(selected.iter())
+        .filter(|(sp, _)| sp.mode == RustSchemataSiteMode::FallbackSubprocess)
+        .map(|(_, site)| site.clone())
+        .collect()
+}
+
+fn merge_fallback_outcomes<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    fallback_sites: Vec<Site>,
+    mut outcomes: HashMap<String, String>,
+    killers: HashMap<String, String>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    fb: &FallbackTarget<'_>,
+) -> PlanExecutionOutcome {
+    if !fallback_sites.is_empty() {
+        match run_fallback_sites(req, fallback_sites, runner, baselines, fb) {
+            PlanExecutionOutcome::Completed {
+                outcomes: fb_outcomes,
+                ..
+            } => {
+                outcomes.extend(fb_outcomes);
+            }
+            other => return other,
+        }
     }
+    PlanExecutionOutcome::Completed { outcomes, killers }
+}
+
+fn run_compiled_schemata<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    pool: &mut ReusableRustPool,
+    compiled: CompileLoopOutcome,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    fb: &FallbackTarget<'_>,
+    stats: &mut RustSchemataStats,
+) -> PlanExecutionOutcome {
+    let probe = run_baseline_and_probe(pool, &compiled.binaries);
+    if !probe.ok {
+        return PlanExecutionOutcome::BaselineFailed {
+            command_display: probe.failed_display,
+            output_tail: probe.failure_tail,
+        };
+    }
+    let mutant_timeout = match req.timeout_policy.validate_against_baseline(probe.seconds) {
+        Ok(t) => t,
+        Err(message) => return PlanExecutionOutcome::TimeoutCapTooLow { message },
+    };
+    let (outcomes, killers, probe_skipped) = run_schematized_sites(
+        req,
+        pool,
+        &compiled.plan,
+        &compiled.binaries,
+        &probe,
+        mutant_timeout,
+    );
+    stats.set_probe_skipped(probe_skipped);
+    pool.restore_active_file();
+    let fallback_sites = collect_fallback_sites(&compiled.plan, req.selected);
+    merge_fallback_outcomes(req, fallback_sites, outcomes, killers, runner, baselines, fb)
+}
+
+fn execute_rust_schemata_inner<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    pool_slot: &mut Option<ReusableRustPool>,
+    command: &Command,
+    cwd: &Path,
+) -> (PlanExecutionOutcome, RustSchemataStats) {
+    let mut stats = RustSchemataStats::default();
+    let target_dir = warm_target_dir(req.root);
+    let fb = FallbackTarget {
+        command,
+        cwd,
+        target_dir: &target_dir,
+        build_jobs: resolve_build_jobs(),
+    };
+    let Some((root_resolved, pkg_dir, relative, target_rel_pkg, source_str)) =
+        prepare_schemata_context(req, cwd)
+    else {
+        return (fallback_all(req, runner, baselines, &fb), stats);
+    };
+    let Ok(pool) = ensure_pool(
+        pool_slot,
+        &root_resolved,
+        &pkg_dir,
+        &relative,
+        req.original,
+        req.importers,
+    ) else {
+        return (fallback_all(req, runner, baselines, &fb), stats);
+    };
+    let target = CompileTarget {
+        source_str,
+        original_bytes: req.original,
+        selected: req.selected,
+        rel_root: &relative,
+        rel_pkg: &target_rel_pkg,
+    };
+    let compiled = compile_with_pruning(pool, &target, &mut stats);
+    if compiled.binaries.is_empty() {
+        pool.restore_active_file();
+        return (fallback_all(req, runner, baselines, &fb), stats);
+    }
+    let outcome = run_compiled_schemata(req, pool, compiled, runner, baselines, &fb, &mut stats);
+    (outcome, stats)
 }
 
 /// Execute Rust mutation sites using compile-once Mutant Schemata and direct binary execution,
@@ -1001,122 +1011,15 @@ pub(crate) fn execute_rust_schemata_plan<R: Runner + Sync>(
     command: &Command,
     cwd: &Path,
 ) -> RustSchemataRunResult {
-    let mut stats = RustSchemataStats::default();
-    let target_dir = warm_target_dir(req.root);
-    let build_jobs = resolve_build_jobs();
-    let fb = FallbackTarget {
-        command,
-        cwd,
-        target_dir: &target_dir,
-        build_jobs,
-    };
-    let Ok(source_str) = std::str::from_utf8(req.original) else {
-        return fallback_all(req, runner, baselines, &fb, stats);
-    };
-    let Some((root_resolved, pkg_dir, relative, target_rel_pkg)) =
-        resolve_target_paths(req.root, req.source, cwd)
-    else {
-        return fallback_all(req, runner, baselines, &fb, stats);
-    };
-    let pool = match ensure_pool(pool_slot, &root_resolved, &pkg_dir, &relative, req.original, req.importers) {
-        Ok(p) => p,
-        Err(_) => {
-            return fallback_all(req, runner, baselines, &fb, stats);
-        }
-    };
-
-    let target = CompileTarget {
-        source_str,
-        original_bytes: req.original,
-        selected: req.selected,
-        rel_root: &relative,
-        rel_pkg: &target_rel_pkg,
-    };
-    let compiled = compile_with_pruning(pool, &target, &mut stats);
-    if compiled.binaries.is_empty() {
-        pool.restore_active_file();
-        return fallback_all(req, runner, baselines, &fb, stats);
-    }
-
-    let probe = run_baseline_and_probe(pool, &compiled.binaries);
-    if !probe.ok {
-        return RustSchemataRunResult {
-            plan_outcome: PlanExecutionOutcome::BaselineFailed {
-                command_display: probe.failed_display,
-                output_tail: probe.failure_tail,
-            },
-            killers: HashMap::new(),
-            stats,
-        };
-    }
-    let mutant_timeout = match req.timeout_policy.validate_against_baseline(probe.seconds) {
-        Ok(t) => t,
-        Err(message) => {
-            return RustSchemataRunResult {
-                plan_outcome: PlanExecutionOutcome::TimeoutCapTooLow { message },
-                killers: HashMap::new(),
-                stats,
-            };
-        }
-    };
-
-    let (mut outcomes, killers, probe_skipped) = run_schematized_sites(
-        req,
-        pool,
-        &compiled.plan,
-        &compiled.binaries,
-        &probe,
-        mutant_timeout,
-    );
-    stats.probe_skipped = probe_skipped;
-    pool.restore_active_file();
-
-    let fallback_sites: Vec<Site> = compiled
-        .plan
-        .site_plans
-        .iter()
-        .zip(req.selected.iter())
-        .filter(|(sp, _)| sp.mode == RustSchemataSiteMode::FallbackSubprocess)
-        .map(|(_, site)| site.clone())
-        .collect();
-    if !fallback_sites.is_empty() {
-        match run_fallback_sites(req, fallback_sites, runner, baselines, &fb) {
-            PlanExecutionOutcome::Completed {
-                outcomes: fb_outcomes,
-                ..
-            } => {
-                outcomes.extend(fb_outcomes);
-            }
-            other => {
-                return RustSchemataRunResult {
-                    plan_outcome: other,
-                    killers,
-                    stats,
-                };
-            }
-        }
-    }
-
-    RustSchemataRunResult {
-        plan_outcome: PlanExecutionOutcome::Completed {
-            outcomes,
-            killers: killers.clone(),
-        },
-        killers,
-        stats,
-    }
-}
-
-/// Validate a [`TimeoutPolicy`] against a measured baseline duration.
-#[allow(dead_code)]
-pub(crate) fn validate_rust_timeout(policy: TimeoutPolicy, baseline_seconds: f64) -> Result<f64, String> {
-    policy.validate_against_baseline(baseline_seconds)
+    let (plan_outcome, _stats) =
+        execute_rust_schemata_inner(req, runner, baselines, pool_slot, command, cwd);
+    RustSchemataRunResult { plan_outcome }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::{CommandRunner, TestPlan};
+    use crate::runner::{CommandRunner, TestPlan, TimeoutPolicy};
     use crate::sites::discover_raw;
 
     fn make_site(file: &str, raw: &crate::sites::RawSite, idx: usize) -> Site {
@@ -1180,6 +1083,54 @@ mod tests {
     }
 
     #[test]
+    fn parse_artifact_filters_non_test_and_orders_all_priorities() {
+        assert_eq!(artifact_priority(&["lib"]), (0, "lib"));
+        assert_eq!(artifact_priority(&["bin"]), (1, "bin"));
+        assert_eq!(artifact_priority(&["proc-macro"]), (2, "proc-macro"));
+        assert_eq!(artifact_priority(&["test"]), (3, "test"));
+        assert_eq!(artifact_priority(&["custom-kind"]), (4, "other"));
+
+        let non_test_bin = serde_json::json!({
+            "reason": "compiler-artifact",
+            "executable": "/tmp/mutator",
+            "profile": { "test": false },
+            "target": { "kind": ["bin"], "name": "mutator" }
+        });
+        assert!(parse_artifact(&non_test_bin).is_none());
+
+        let missing_profile = serde_json::json!({
+            "reason": "compiler-artifact",
+            "executable": "/tmp/mutator",
+            "target": { "kind": ["bin"], "name": "mutator" }
+        });
+        assert!(parse_artifact(&missing_profile).is_none());
+
+        let lib_test = serde_json::json!({
+            "reason": "compiler-artifact",
+            "executable": "/tmp/lib-test",
+            "profile": { "test": true },
+            "target": { "kind": ["lib"], "name": "demo" }
+        });
+        assert_eq!(parse_artifact(&lib_test).map(|b| b.key), Some("lib".to_string()));
+
+        let bin_test = serde_json::json!({
+            "reason": "compiler-artifact",
+            "executable": "/tmp/bin-test",
+            "profile": { "test": true },
+            "target": { "kind": ["bin"], "name": "demo" }
+        });
+        assert_eq!(
+            parse_artifact(&bin_test).map(|b| b.key),
+            Some("bin:demo".to_string())
+        );
+
+        let merged = "Blocking waiting for file lock\n{\"reason\":\"compiler-artifact\",\"executable\":\"/tmp/it\",\"profile\":{\"test\":true},\"target\":{\"kind\":[\"test\"],\"name\":\"it\"}}\n";
+        let parsed = parse_cargo_json(merged, "src/lib.rs", "src/lib.rs", Path::new("/tmp"));
+        assert_eq!(parsed.binaries.len(), 1);
+        assert_eq!(parsed.binaries[0].key, "test:it");
+    }
+
+    #[test]
     fn end_to_end_prunes_uncompilable_skips_unhit_and_records_killers() {
         let (root, src_path, source) = create_fixture_crate();
         let raws = discover_raw(&source, "rust", "src/lib.rs").expect("discover");
@@ -1218,17 +1169,18 @@ mod tests {
         let mut baselines = BaselineCache::new();
         let mut pool = None;
         let runner = CommandRunner::new(false);
-        let result = execute_rust_schemata_plan(&req, &runner, &mut baselines, &mut pool, &cmd, &root);
+        let (plan_outcome, stats) =
+            execute_rust_schemata_inner(&req, &runner, &mut baselines, &mut pool, &cmd, &root);
 
-        assert_eq!(result.stats.pruned_sites, 1, "expected String + &str auto-pruned: {:?}", result.stats);
-        assert_eq!(result.stats.successful_compiles, 1, "expected 1 passing compile after pruning: {:?}", result.stats);
-        assert_eq!(result.stats.probe_skipped, 1, "expected unhit site skipped by probe: {:?}", result.stats);
-        assert_eq!(result.killers.get("m-1").map(String::as_str), Some("lib"));
+        assert_eq!(stats.pruned_sites, 1, "expected String + &str auto-pruned: {stats:?}");
+        assert_eq!(stats.successful_compiles, 1, "expected 1 passing compile after pruning: {stats:?}");
+        assert_eq!(stats.probe_skipped, 1, "expected unhit site skipped by probe: {stats:?}");
 
-        let outcomes = match result.plan_outcome {
-            PlanExecutionOutcome::Completed { outcomes, .. } => outcomes,
+        let (outcomes, killers) = match plan_outcome {
+            PlanExecutionOutcome::Completed { outcomes, killers } => (outcomes, killers),
             other => panic!("expected Completed, got {other:?}"),
         };
+        assert_eq!(killers.get("m-1").map(String::as_str), Some("lib"));
         assert_eq!(outcomes.get("m-1").map(String::as_str), Some("killed"));
         assert_eq!(outcomes.get("m-2").map(String::as_str), Some("survived"));
         assert_eq!(outcomes.get("m-3").map(String::as_str), Some("killed"));

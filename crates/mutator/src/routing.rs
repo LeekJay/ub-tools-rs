@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use crate::path_util::{relative_posix, resolve_path};
 use crate::probe::ProbePlan;
 use crate::sources::DiscoverProvider;
-use crate::vitest::{RouteSpec, SpecDiag};
+use crate::vitest::{RouteSpec, SpecDiag, TestCaseDiag};
 
 /// Spec files partitioned by import-graph distance from the mutated target file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -305,11 +305,10 @@ fn route_for_spec_diag_by(
     })
 }
 
-fn touch_for_spec_diag(diag: &SpecDiag, probe_id: usize) -> Option<SpecTouch> {
-    let hit_at_module_load = diag.module_hits.contains(&probe_id);
+fn collect_hit_test_ids(tests: &[TestCaseDiag], probe_id: usize) -> (HashSet<String>, bool) {
     let mut test_ids = HashSet::new();
     let mut unnamed_hit = false;
-    for t in &diag.tests {
+    for t in tests {
         if !t.hits.contains(&probe_id) {
             continue;
         }
@@ -319,6 +318,12 @@ fn touch_for_spec_diag(diag: &SpecDiag, probe_id: usize) -> Option<SpecTouch> {
             test_ids.insert(t.id.clone());
         }
     }
+    (test_ids, unnamed_hit)
+}
+
+fn touch_for_spec_diag(diag: &SpecDiag, probe_id: usize) -> Option<SpecTouch> {
+    let hit_at_module_load = diag.module_hits.contains(&probe_id);
+    let (test_ids, unnamed_hit) = collect_hit_test_ids(&diag.tests, probe_id);
     if !hit_at_module_load && !unnamed_hit && test_ids.is_empty() {
         return None;
     }
@@ -422,37 +427,49 @@ impl CoverageRouter {
         }
     }
 
-    /// Compute the ordered route for site index `site_idx`, promoting `last_killer_spec` when applicable.
-    pub fn route_for_site(&self, site_idx: usize) -> SiteRoute {
-        let killer = self
-            .last_killer_spec
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-
-        if !self.probe_active {
-            if let Some(k) = killer
-                && self.all_specs_ordered.len() > 1
-                && self.all_specs_ordered.iter().any(|s| same_rel(s, &k))
-            {
-                let mut ordered: Vec<RouteSpec> = Vec::with_capacity(self.all_specs_ordered.len());
-                ordered.push(RouteSpec {
-                    rel_path: k.clone(),
-                    test_ids: Vec::new(),
-                });
-                for s in &self.all_specs_ordered {
-                    if !same_rel(s, &k) {
-                        ordered.push(RouteSpec {
-                            rel_path: s.clone(),
-                            test_ids: Vec::new(),
-                        });
-                    }
-                }
-                return SiteRoute::Scoped(ordered);
-            }
+    fn route_when_probe_inactive(&self, killer: Option<String>) -> SiteRoute {
+        let Some(k) = killer else {
+            return SiteRoute::AllInTier;
+        };
+        if self.all_specs_ordered.len() <= 1
+            || !self.all_specs_ordered.iter().any(|s| same_rel(s, &k))
+        {
             return SiteRoute::AllInTier;
         }
+        let mut ordered = Vec::with_capacity(self.all_specs_ordered.len());
+        ordered.push(RouteSpec {
+            rel_path: k.clone(),
+            test_ids: Vec::new(),
+        });
+        for s in &self.all_specs_ordered {
+            if !same_rel(s, &k) {
+                ordered.push(RouteSpec {
+                    rel_path: s.clone(),
+                    test_ids: Vec::new(),
+                });
+            }
+        }
+        SiteRoute::Scoped(ordered)
+    }
 
+    fn promote_killer_in_routes(base_routes: &[RouteSpec], killer: Option<String>) -> Vec<RouteSpec> {
+        let mut routes = base_routes.to_vec();
+        if let Some(k) = killer
+            && let Some(pos) = routes.iter().position(|r| same_rel(&r.rel_path, &k))
+            && pos > 0
+        {
+            let picked = routes.remove(pos);
+            routes.insert(0, picked);
+        }
+        routes
+    }
+
+    /// Compute the ordered route for site index `site_idx`, promoting `last_killer_spec` when applicable.
+    pub fn route_for_site(&self, site_idx: usize) -> SiteRoute {
+        let killer = self.last_killer_spec.lock().ok().and_then(|g| g.clone());
+        if !self.probe_active {
+            return self.route_when_probe_inactive(killer);
+        }
         let Some(Some(base_routes)) = self.site_routes.get(site_idx) else {
             return SiteRoute::AllInTier;
         };
@@ -463,15 +480,7 @@ impl CoverageRouter {
                 SiteRoute::NotCoveredInTier
             };
         }
-        let mut routes = base_routes.clone();
-        if let Some(k) = killer
-            && let Some(pos) = routes.iter().position(|r| same_rel(&r.rel_path, &k))
-            && pos > 0
-        {
-            let picked = routes.remove(pos);
-            routes.insert(0, picked);
-        }
-        SiteRoute::Scoped(routes)
+        SiteRoute::Scoped(Self::promote_killer_in_routes(base_routes, killer))
     }
 }
 
@@ -896,5 +905,66 @@ mod tests {
         assert_eq!(many_batches.len(), 2);
         assert_eq!(many_batches[0].sites.len(), MAX_PACKED_BATCH_SIZE);
         assert_eq!(many_batches[1].sites.len(), 2);
+    }
+
+    #[test]
+    fn inactive_router_promotes_killer_and_touch_handles_unnamed_module_and_unprobed() {
+        let inactive = CoverageRouter::build(
+            None,
+            &[
+                SpecDiag {
+                    rel_path: "fast.spec.ts".into(),
+                    duration_ms: 5.0,
+                    ..SpecDiag::default()
+                },
+                SpecDiag {
+                    rel_path: "slow.spec.ts".into(),
+                    duration_ms: 50.0,
+                    ..SpecDiag::default()
+                },
+            ],
+        );
+        assert!(matches!(inactive.route_for_site(0), SiteRoute::AllInTier));
+        inactive.record_killer("slow.spec.ts");
+        match inactive.route_for_site(0) {
+            SiteRoute::Scoped(routes) => {
+                assert_eq!(routes[0].rel_path, "slow.spec.ts");
+                assert_eq!(routes[1].rel_path, "fast.spec.ts");
+            }
+            other => panic!("expected killer-promoted route, got {other:?}"),
+        }
+
+        let plan = ProbePlan {
+            instrumented: vec![],
+            site_probe_ids: vec![Some(1), None, Some(2)],
+            site_infection_sound: vec![false, false, false],
+            probe_count: 2,
+        };
+        let diags = vec![SpecDiag {
+            rel_path: "edge.spec.ts".into(),
+            duration_ms: 10.0,
+            has_concurrent: false,
+            module_hits: vec![],
+            module_infects: vec![],
+            tests: vec![
+                TestCaseDiag {
+                    id: String::new(),
+                    duration_ms: 1.0,
+                    hits: vec![1],
+                    infects: vec![],
+                },
+                TestCaseDiag {
+                    id: "named".into(),
+                    duration_ms: 2.0,
+                    hits: vec![],
+                    infects: vec![],
+                },
+            ],
+        }];
+        let router = CoverageRouter::build(Some(&plan), &diags);
+        assert!(matches!(router.route_for_site(1), SiteRoute::AllInTier));
+        assert!(matches!(router.route_for_site(2), SiteRoute::NotCoveredInTier));
+        let touch = touch_for_spec_diag(&diags[0], 1).expect("unnamed hit touch");
+        assert!(touch.whole_spec);
     }
 }

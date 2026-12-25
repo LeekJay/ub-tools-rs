@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::model::Site;
+use crate::schemata::{SpanIndex, binary_operator_node, node_text, operator_between};
 
 const MAX_ARM_BUDGET_BYTES: usize = 8 * 1024;
 
@@ -132,19 +133,14 @@ struct Constraints {
     unary_ops: HashMap<(usize, usize), usize>,
     leaves: HashMap<(usize, usize), usize>,
     active_ids: HashSet<usize>,
-    target_spans: Vec<(usize, usize)>,
+    pending_spans: Vec<(usize, usize, usize)>,
+    span_index: SpanIndex,
 }
 
 struct WalkFrame<'tree> {
     node: Node<'tree>,
     exclude: Option<&'static str>,
     mod_depth: usize,
-}
-
-fn node_text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
-    source
-        .get(node.start_byte()..node.end_byte())
-        .unwrap_or_default()
 }
 
 fn parse_rust(source: &str) -> Result<Tree, String> {
@@ -180,19 +176,27 @@ fn is_const_fn(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+const EXCLUDED_NODE_KINDS: &[(&str, &str)] = &[
+    ("const_item", "const_item"),
+    ("static_item", "static_item"),
+    ("const_block", "const_block"),
+    ("array_type", "array_type_length"),
+    ("macro_invocation", "macro_invocation"),
+    ("attribute_item", "attribute"),
+    ("inner_attribute_item", "attribute"),
+    ("type_arguments", "type_or_const_arg"),
+    ("const_parameter", "type_or_const_arg"),
+];
+
 fn node_self_exclusion(node: Node<'_>, source: &str) -> Option<&'static str> {
-    match node.kind() {
-        "const_item" => Some("const_item"),
-        "static_item" => Some("static_item"),
-        "const_block" => Some("const_block"),
-        "array_type" => Some("array_type_length"),
-        "macro_invocation" => Some("macro_invocation"),
-        "attribute_item" | "inner_attribute_item" => Some("attribute"),
-        "type_arguments" | "const_parameter" => Some("type_or_const_arg"),
-        k if k.ends_with("_pattern") => Some("pattern"),
-        _ if is_const_fn(node, source) => Some("const_fn"),
-        _ => None,
+    let kind = node.kind();
+    if let Some(&(_, reason)) = EXCLUDED_NODE_KINDS.iter().find(|&&(k, _)| k == kind) {
+        return Some(reason);
     }
+    if kind.ends_with("_pattern") {
+        return Some("pattern");
+    }
+    is_const_fn(node, source).then_some("const_fn")
 }
 
 fn child_exclusion<'tree>(
@@ -311,26 +315,6 @@ fn classify_node(
     }
 }
 
-fn operator_between<'tree>(
-    node: Node<'tree>,
-    min_start: usize,
-    max_end: usize,
-) -> Option<Node<'tree>> {
-    if let Some(op) = node.child_by_field_name("operator") {
-        return Some(op);
-    }
-    let mut cursor = node.walk();
-    node.children(&mut cursor).find(|&child| {
-        child.start_byte() >= min_start && child.end_byte() <= max_end && !child.is_extra()
-    })
-}
-
-fn binary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let left = node.child_by_field_name("left")?;
-    let right = node.child_by_field_name("right")?;
-    operator_between(node, left.end_byte(), right.start_byte())
-}
-
 fn unary_argument_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     node.child_by_field_name("value")
         .or_else(|| node.child_by_field_name("argument"))
@@ -375,7 +359,8 @@ impl Constraints {
         }
         self.site_mod_depth.insert(candidate.id, mod_depth);
         self.active_ids.insert(candidate.id);
-        self.target_spans.push(node_span);
+        self.pending_spans
+            .push((node_span.0, node_span.1, candidate.id));
     }
 }
 
@@ -469,7 +454,8 @@ fn collect_constraints(
         unary_ops: HashMap::new(),
         leaves: HashMap::new(),
         active_ids: HashSet::new(),
-        target_spans: Vec::new(),
+        pending_spans: Vec::new(),
+        span_index: SpanIndex::default(),
     };
     let mut stack = vec![WalkFrame {
         node: root,
@@ -504,13 +490,9 @@ fn collect_constraints(
             });
         }
     }
+    let pending = std::mem::take(&mut constraints.pending_spans);
+    constraints.span_index.rebuild(pending);
     constraints
-}
-
-fn span_contains_any(node_span: (usize, usize), target_spans: &[(usize, usize)]) -> bool {
-    target_spans
-        .iter()
-        .any(|&(s, e)| s >= node_span.0 && e <= node_span.1)
 }
 
 fn hit_fn_path(mod_depth: usize) -> String {
@@ -566,7 +548,7 @@ struct Emitter<'a> {
 impl<'a> Emitter<'a> {
     fn emit_node(&mut self, node: Node<'_>) -> RenderedChunk {
         let span = (node.start_byte(), node.end_byte());
-        if !span_contains_any(span, &self.constraints.target_spans) {
+        if !self.constraints.span_index.has_active_site_in(span.0, span.1) {
             return RenderedChunk::from_slice(node_text(self.source, node));
         }
         if let Some(&id) = self.constraints.leaves.get(&span) {
@@ -594,7 +576,7 @@ impl<'a> Emitter<'a> {
             if cs > cursor_byte {
                 out.push_str(self.source.get(cursor_byte..cs).unwrap_or_default());
             }
-            if span_contains_any((cs, ce), &self.constraints.target_spans) {
+            if self.constraints.span_index.has_active_site_in(cs, ce) {
                 let sub = self.emit_node(child);
                 out.push_chunk(&sub);
             } else {
@@ -898,4 +880,58 @@ pub fn map_error_spans_to_site_ids(
     let mut ids: Vec<usize> = found.into_iter().collect();
     ids.sort_unstable();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_site(line: usize, start: usize, end: usize, orig: &str, mutant: &str, id: &str) -> Site {
+        Site {
+            file: "src/lib.rs".to_string(),
+            namespace: "demo".to_string(),
+            form_id: "fn/f".to_string(),
+            name: "f".to_string(),
+            line,
+            start,
+            end,
+            original: orig.to_string(),
+            mutant: mutant.to_string(),
+            category: "arithmetic".to_string(),
+            mutation_id: id.to_string(),
+            anchor_line: line,
+        }
+    }
+
+    #[test]
+    fn line_matching_sites_handles_line_only_and_non_overlapping_spans() {
+        let source = "pub fn f(a: i32) -> i32 {\n    let x = a + 1;\n    x - 1\n}\n";
+        let plus = source.find('+').expect("plus");
+        let minus = source.rfind('-').expect("minus");
+        let sites = vec![
+            test_site(2, plus, plus + 1, "+", "-", "m-1"),
+            test_site(3, minus, minus + 1, "-", "+", "m-2"),
+        ];
+        let plan = compile_rust_schemata(source, &sites);
+        assert_eq!(plan.schematized_count, 2);
+
+        let line_only = RustErrorSpan {
+            byte_start: 0,
+            byte_end: 0,
+            line_start: 2,
+            line_end: 2,
+        };
+        assert_eq!(map_error_spans_to_site_ids(&plan, &[line_only]), vec![1]);
+
+        let outside_bytes_same_line = RustErrorSpan {
+            byte_start: plan.transformed_source.len(),
+            byte_end: plan.transformed_source.len() + 4,
+            line_start: 3,
+            line_end: 3,
+        };
+        assert_eq!(
+            map_error_spans_to_site_ids(&plan, &[outside_bytes_same_line]),
+            vec![2]
+        );
+    }
 }

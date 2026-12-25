@@ -1221,12 +1221,12 @@ struct DriverReply {
 }
 
 #[derive(Clone, Default)]
-struct TailBuffer {
+pub(crate) struct TailBuffer {
     inner: Arc<Mutex<VecDeque<u8>>>,
 }
 
 impl TailBuffer {
-    fn push_line(&self, line: &str) {
+    pub(crate) fn push_line(&self, line: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for b in line.as_bytes() {
             if guard.len() >= DIAGNOSTIC_TAIL_LIMIT {
@@ -1240,7 +1240,7 @@ impl TailBuffer {
         guard.push_back(b'\n');
     }
 
-    fn snapshot_tail(&self, max_bytes: usize) -> String {
+    pub(crate) fn snapshot_tail(&self, max_bytes: usize) -> String {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let len = guard.len();
         let skip = len.saturating_sub(max_bytes);
@@ -1756,9 +1756,7 @@ impl VitestWorker {
     }
 
     fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        alloc_ipc_id(&mut self.next_id)
     }
 
     fn write_json_line<T: Serialize>(&mut self, payload: &T) -> Result<(), VitestDriverError> {
@@ -1828,11 +1826,12 @@ impl VitestWorker {
 
     fn kill_and_reap(&mut self) {
         self.alive = false;
-        let _ = self.stdin.take();
-        terminate_process_tree(&mut self.child);
-        reap_bounded(&mut self.child, POST_KILL_REAP);
-        let _ = self._stdout_thread.take();
-        let _ = self._stderr_thread.take();
+        kill_and_reap_worker(
+            &mut self.child,
+            &mut self.stdin,
+            (&mut self._stdout_thread, &mut self._stderr_thread),
+            POST_KILL_REAP,
+        );
     }
 
     fn shutdown_gracefully(&mut self) {
@@ -1893,10 +1892,30 @@ fn spawn_protocol_reader<R: Read + Send + 'static>(
     })
 }
 
-fn spawn_stderr_drain<R: Read + Send + 'static>(
+pub(crate) fn alloc_ipc_id(next_id: &mut u64) -> u64 {
+    let id = *next_id;
+    *next_id += 1;
+    id
+}
+
+pub(crate) fn kill_and_reap_worker(
+    child: &mut Child,
+    stdin: &mut Option<BufWriter<ChildStdin>>,
+    threads: (&mut Option<JoinHandle<()>>, &mut Option<JoinHandle<()>>),
+    reap_wait: Duration,
+) {
+    let _ = stdin.take();
+    terminate_process_tree(child);
+    reap_bounded(child, reap_wait);
+    let _ = threads.0.take();
+    let _ = threads.1.take();
+}
+
+pub(crate) fn spawn_tagged_stderr_drain<R: Read + Send + 'static>(
     stderr: R,
     tail: TailBuffer,
     verbose: bool,
+    tag: &'static str,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
@@ -1909,7 +1928,7 @@ fn spawn_stderr_drain<R: Read + Send + 'static>(
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if !trimmed.is_empty() {
                         if verbose {
-                            eprintln!("[vitest-worker] {trimmed}");
+                            eprintln!("[{tag}] {trimmed}");
                         }
                         tail.push_line(trimmed);
                     }
@@ -1917,6 +1936,14 @@ fn spawn_stderr_drain<R: Read + Send + 'static>(
             }
         }
     })
+}
+
+fn spawn_stderr_drain<R: Read + Send + 'static>(
+    stderr: R,
+    tail: TailBuffer,
+    verbose: bool,
+) -> JoinHandle<()> {
+    spawn_tagged_stderr_drain(stderr, tail, verbose, "vitest-worker")
 }
 
 #[cfg(test)]

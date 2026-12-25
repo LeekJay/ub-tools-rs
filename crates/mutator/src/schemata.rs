@@ -106,13 +106,13 @@ struct IndexedSite<'a> {
     site: &'a Site,
 }
 
-fn node_text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
+pub(crate) fn node_text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
     source
         .get(node.start_byte()..node.end_byte())
         .unwrap_or_default()
 }
 
-fn operator_between<'tree>(
+pub(crate) fn operator_between<'tree>(
     node: Node<'tree>,
     min_start: usize,
     max_end: usize,
@@ -126,13 +126,13 @@ fn operator_between<'tree>(
     })
 }
 
-fn binary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+pub(crate) fn binary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     let left = node.child_by_field_name("left")?;
     let right = node.child_by_field_name("right")?;
     operator_between(node, left.end_byte(), right.start_byte())
 }
 
-fn unary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+pub(crate) fn unary_operator_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     let arg = node.child_by_field_name("argument")?;
     operator_between(node, 0, arg.start_byte())
 }
@@ -344,7 +344,7 @@ const SHORT_CIRCUIT_OPS: &[(&str, &str, &str)] = &[
     ("??", "||", "__mut_nul"),
 ];
 
-fn lookup_op_helper(
+pub(crate) fn lookup_op_helper(
     table: &'static [(&'static str, &'static str, &'static str)],
     op: &str,
     mutant: &str,
@@ -353,6 +353,55 @@ fn lookup_op_helper(
         .iter()
         .find(|&&(o, m, _)| o == op && m == mutant)
         .map(|&(_, _, helper)| helper)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SpanIndex {
+    sorted: Vec<(usize, usize, usize)>,
+}
+
+impl SpanIndex {
+    pub(crate) fn rebuild<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (usize, usize, usize)>,
+    {
+        self.sorted = entries.into_iter().collect();
+        self.sorted.sort_unstable();
+    }
+
+    pub(crate) fn has_active_site_in(&self, start: usize, end: usize) -> bool {
+        let pos = self.sorted.partition_point(|&(s, _, _)| s < start);
+        for &(s, e, _) in &self.sorted[pos..] {
+            if s >= end {
+                break;
+            }
+            if e <= end {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn splice_range(
+    source: &str,
+    range_start: usize,
+    range_end: usize,
+    mut edits: Vec<(usize, usize, String)>,
+) -> String {
+    edits.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut out = String::with_capacity((range_end - range_start) + 64);
+    let mut cursor = range_start;
+    for (start, end, replacement) in edits {
+        if start < cursor || end > range_end {
+            continue;
+        }
+        out.push_str(&source[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..range_end]);
+    out
 }
 
 fn non_short_circuit_helper(op: &str, mutant: &str) -> Option<&'static str> {
@@ -384,7 +433,7 @@ struct RewriteCtx<'a> {
     by_span: HashMap<(usize, usize), IndexedSite<'a>>,
     active_ids: HashSet<usize>,
     fallback_reasons: HashMap<usize, String>,
-    sorted_spans: Vec<(usize, usize, usize)>,
+    span_index: SpanIndex,
     used_ids: HashSet<usize>,
     sound_ids: HashSet<usize>,
 }
@@ -409,7 +458,7 @@ impl<'a> RewriteCtx<'a> {
             by_span,
             active_ids,
             fallback_reasons,
-            sorted_spans: Vec::new(),
+            span_index: SpanIndex::default(),
             used_ids: HashSet::new(),
             sound_ids: HashSet::new(),
         };
@@ -425,26 +474,17 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn rebuild_sorted_spans(&mut self) {
-        self.sorted_spans = self
-            .by_span
-            .iter()
-            .filter(|(_, entry)| self.active_ids.contains(&entry.id))
-            .map(|(&(s, e), entry)| (s, e, entry.id))
-            .collect();
-        self.sorted_spans.sort_unstable();
+        let active = &self.active_ids;
+        self.span_index.rebuild(
+            self.by_span
+                .iter()
+                .filter(|(_, entry)| active.contains(&entry.id))
+                .map(|(&(s, e), entry)| (s, e, entry.id)),
+        );
     }
 
     fn has_active_site_in(&self, start: usize, end: usize) -> bool {
-        let pos = self.sorted_spans.partition_point(|&(s, _, _)| s < start);
-        for &(s, e, _) in &self.sorted_spans[pos..] {
-            if s >= end {
-                break;
-            }
-            if e <= end {
-                return true;
-            }
-        }
-        false
+        self.span_index.has_active_site_in(start, end)
     }
 
     fn active_site_at(&self, node: Node<'_>) -> Option<&IndexedSite<'a>> {
@@ -513,21 +553,9 @@ impl<'a> RewriteCtx<'a> {
         &self,
         range_start: usize,
         range_end: usize,
-        mut edits: Vec<(usize, usize, String)>,
+        edits: Vec<(usize, usize, String)>,
     ) -> String {
-        edits.sort_by_key(|(s, e, _)| (*s, *e));
-        let mut out = String::with_capacity((range_end - range_start) + 64);
-        let mut cursor = range_start;
-        for (start, end, replacement) in edits {
-            if start < cursor || end > range_end {
-                continue;
-            }
-            out.push_str(&self.source[cursor..start]);
-            out.push_str(&replacement);
-            cursor = end;
-        }
-        out.push_str(&self.source[cursor..range_end]);
-        out
+        splice_range(self.source, range_start, range_end, edits)
     }
 
     fn rewrite_children_verbatim(&mut self, node: Node<'_>) -> String {

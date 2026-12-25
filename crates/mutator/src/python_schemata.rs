@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::model::Site;
+use crate::schemata::{
+    SpanIndex, binary_operator_node, lookup_op_helper, node_text, splice_range,
+    unary_operator_node,
+};
 
 /// Runtime helpers appended at EOF of transformed Python modules so line numbers stay exact.
 pub const PYTHON_SCHEMATA_RUNTIME_HELPERS: &str = r#"
@@ -238,74 +242,57 @@ const COMPREHENSION_KINDS: &[&str] = &[
     "generator_expression",
 ];
 
-fn lookup_helper(
-    table: &'static [(&'static str, &'static str, &'static str)],
-    orig: &str,
-    mutant: &str,
-) -> Option<&'static str> {
-    table
-        .iter()
-        .find(|&&(o, m, _)| o == orig && m == mutant)
-        .map(|&(_, _, h)| h)
-}
-
-fn node_text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
-    source
-        .get(node.start_byte()..node.end_byte())
-        .unwrap_or_default()
-}
-
-fn is_comprehension_kind(kind: &str) -> bool {
-    COMPREHENSION_KINDS.contains(&kind)
-}
-
 fn child_is_field(parent: Node<'_>, child: Node<'_>, field: &str) -> bool {
     parent
         .child_by_field_name(field)
         .is_some_and(|node| node.id() == child.id())
 }
 
+fn enters_type_annotation(parent: Node<'_>, child: Node<'_>) -> bool {
+    matches!(parent.kind(), "type" | "type_alias_statement")
+        || child_is_field(parent, child, "return_type")
+        || child_is_field(parent, child, "type")
+}
+
+fn enters_pattern_scope(kind: &str) -> bool {
+    matches!(kind, "case_pattern" | "as_pattern_target")
+}
+
+fn next_deferred_state(parent: Node<'_>, child: Node<'_>, current: bool) -> bool {
+    match parent.kind() {
+        "function_definition" | "lambda" => child_is_field(parent, child, "body"),
+        "class_definition" | "decorated_definition" => false,
+        _ => current,
+    }
+}
+
 fn child_scope_flags(parent: Node<'_>, child: Node<'_>, flags: ScopeFlags) -> ScopeFlags {
     let pk = parent.kind();
-    let in_type = flags.in_type_annotation
-        || pk == "type"
-        || pk == "type_alias_statement"
-        || child_is_field(parent, child, "return_type")
-        || child_is_field(parent, child, "type");
-    let in_pattern = flags.in_pattern || pk == "case_pattern" || pk == "as_pattern_target";
-    let in_comprehension = flags.in_comprehension || is_comprehension_kind(pk);
-    let in_deferred = match pk {
-        "function_definition" | "lambda" => child_is_field(parent, child, "body"),
-        "class_definition" => false,
-        "decorated_definition" => false,
-        _ => flags.in_deferred,
-    };
     ScopeFlags {
-        in_deferred,
-        in_comprehension,
-        in_type_annotation: in_type,
-        in_pattern,
+        in_deferred: next_deferred_state(parent, child, flags.in_deferred),
+        in_comprehension: flags.in_comprehension || COMPREHENSION_KINDS.contains(&pk),
+        in_type_annotation: flags.in_type_annotation || enters_type_annotation(parent, child),
+        in_pattern: flags.in_pattern || enters_pattern_scope(pk),
     }
+}
+
+fn is_super_call(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "call"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|f| node_text(source, f) == "super")
 }
 
 fn has_lambda_incompatible_node(node: Node<'_>, source: &str) -> bool {
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
-        let kind = cur.kind();
-        if matches!(kind, "await" | "yield" | "named_expression") {
-            return true;
-        }
-        if kind == "call"
-            && cur
-                .child_by_field_name("function")
-                .is_some_and(|f| node_text(source, f) == "super")
+        if matches!(cur.kind(), "await" | "yield" | "named_expression")
+            || is_super_call(cur, source)
         {
             return true;
         }
         let mut cursor = cur.walk();
-        for child in cur.children(&mut cursor) {
-            stack.push(child);
-        }
+        stack.extend(cur.children(&mut cursor));
     }
     false
 }
@@ -319,10 +306,7 @@ fn comparison_parts<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, Node<'tree
         .children(&mut cursor)
         .filter(|c| !c.is_extra())
         .collect();
-    if children.len() != 3 {
-        return None;
-    }
-    Some((children[0], children[1], children[2]))
+    (children.len() == 3).then(|| (children[0], children[1], children[2]))
 }
 
 struct FallbackEntry {
@@ -335,6 +319,32 @@ struct IndexedSite<'a> {
     site: &'a Site,
 }
 
+fn validate_site_registration(
+    source: &str,
+    site: &Site,
+    accepted: &[(usize, usize)],
+    by_span: &HashMap<(usize, usize), IndexedSite<'_>>,
+) -> Option<FallbackEntry> {
+    let bad_bounds = site.start >= site.end
+        || site.end > source.len()
+        || source.get(site.start..site.end) != Some(site.original.as_str());
+    if bad_bounds {
+        return Some(FallbackEntry {
+            mode: PythonSchemataSiteMode::FallbackSubprocess,
+            reason: "span_mismatch".to_string(),
+        });
+    }
+    let span = (site.start, site.end);
+    let overlaps = accepted.iter().any(|&(s, e)| site.start < e && site.end > s);
+    if overlaps || by_span.contains_key(&span) {
+        return Some(FallbackEntry {
+            mode: PythonSchemataSiteMode::FallbackInMemory,
+            reason: "overlapping_span".to_string(),
+        });
+    }
+    None
+}
+
 struct PyRewriteCtx<'a> {
     source: &'a str,
     by_span: HashMap<(usize, usize), IndexedSite<'a>>,
@@ -342,7 +352,7 @@ struct PyRewriteCtx<'a> {
     fallbacks: HashMap<usize, FallbackEntry>,
     infection_sound_ids: HashSet<usize>,
     used_ids: HashSet<usize>,
-    sorted_spans: Vec<(usize, usize, usize)>,
+    span_index: SpanIndex,
 }
 
 impl<'a> PyRewriteCtx<'a> {
@@ -356,33 +366,12 @@ impl<'a> PyRewriteCtx<'a> {
 
         for (idx, site) in order {
             let id = idx + 1;
+            if let Some(entry) = validate_site_registration(source, site, &accepted_spans, &by_span)
+            {
+                fallbacks.insert(id, entry);
+                continue;
+            }
             let span = (site.start, site.end);
-            let bad_bounds = site.start >= site.end
-                || site.end > source.len()
-                || source.get(site.start..site.end) != Some(site.original.as_str());
-            if bad_bounds {
-                fallbacks.insert(
-                    id,
-                    FallbackEntry {
-                        mode: PythonSchemataSiteMode::FallbackSubprocess,
-                        reason: "span_mismatch".to_string(),
-                    },
-                );
-                continue;
-            }
-            let overlaps = accepted_spans
-                .iter()
-                .any(|&(s, e)| site.start < e && site.end > s);
-            if overlaps || by_span.contains_key(&span) {
-                fallbacks.insert(
-                    id,
-                    FallbackEntry {
-                        mode: PythonSchemataSiteMode::FallbackInMemory,
-                        reason: "overlapping_span".to_string(),
-                    },
-                );
-                continue;
-            }
             accepted_spans.push(span);
             by_span.insert(span, IndexedSite { id, site });
             active_ids.insert(id);
@@ -395,20 +384,20 @@ impl<'a> PyRewriteCtx<'a> {
             fallbacks,
             infection_sound_ids: HashSet::new(),
             used_ids: HashSet::new(),
-            sorted_spans: Vec::new(),
+            span_index: SpanIndex::default(),
         };
-        ctx.rebuild_sorted_spans();
+        ctx.rebuild_span_index();
         ctx
     }
 
-    fn rebuild_sorted_spans(&mut self) {
-        self.sorted_spans = self
-            .by_span
-            .iter()
-            .filter(|(_, entry)| self.active_ids.contains(&entry.id))
-            .map(|(&(s, e), entry)| (s, e, entry.id))
-            .collect();
-        self.sorted_spans.sort_unstable();
+    fn rebuild_span_index(&mut self) {
+        let active = &self.active_ids;
+        self.span_index.rebuild(
+            self.by_span
+                .iter()
+                .filter(|(_, entry)| active.contains(&entry.id))
+                .map(|(&(s, e), entry)| (s, e, entry.id)),
+        );
     }
 
     fn mark_fallback(&mut self, id: usize, mode: PythonSchemataSiteMode, reason: &str) {
@@ -417,19 +406,6 @@ impl<'a> PyRewriteCtx<'a> {
             mode,
             reason: reason.to_string(),
         });
-    }
-
-    fn has_active_site_in(&self, start: usize, end: usize) -> bool {
-        let pos = self.sorted_spans.partition_point(|&(s, _, _)| s < start);
-        for &(s, e, _) in &self.sorted_spans[pos..] {
-            if s >= end {
-                break;
-            }
-            if e <= end {
-                return true;
-            }
-        }
-        false
     }
 
     fn active_site_at(&self, node: Node<'_>) -> Option<(usize, &'a Site)> {
@@ -453,6 +429,18 @@ impl<'a> PyRewriteCtx<'a> {
         }
     }
 
+    fn is_supported_comparison_op(
+        &self,
+        valid_parts: &Option<(Node<'_>, Node<'_>, Node<'_>)>,
+        child: Node<'_>,
+        site: &Site,
+    ) -> bool {
+        valid_parts
+            .as_ref()
+            .is_some_and(|(_, op, _)| op.id() == child.id())
+            && lookup_op_helper(BINARY_HELPERS, &site.original, &site.mutant).is_some()
+    }
+
     fn classify_comparison_fallback(&mut self, node: Node<'_>) {
         if node.kind() != "comparison_operator" {
             return;
@@ -463,14 +451,9 @@ impl<'a> PyRewriteCtx<'a> {
             if child.is_named() || child.is_extra() {
                 continue;
             }
-            let Some((id, site)) = self.active_site_at(child) else {
-                continue;
-            };
-            let is_single_cmp_op = valid_parts
-                .as_ref()
-                .is_some_and(|(_, op, _)| op.id() == child.id())
-                && lookup_helper(BINARY_HELPERS, &site.original, &site.mutant).is_some();
-            if !is_single_cmp_op {
+            if let Some((id, site)) = self.active_site_at(child)
+                && !self.is_supported_comparison_op(&valid_parts, child, site)
+            {
                 self.mark_fallback(
                     id,
                     PythonSchemataSiteMode::FallbackSubprocess,
@@ -490,26 +473,22 @@ impl<'a> PyRewriteCtx<'a> {
         let Some((id, site)) = self.active_site_at(op) else {
             return;
         };
-        if lookup_helper(BOOLEAN_HELPERS, &site.original, &site.mutant).is_none() {
+        if lookup_op_helper(BOOLEAN_HELPERS, &site.original, &site.mutant).is_none() {
             self.mark_fallback(
                 id,
                 PythonSchemataSiteMode::FallbackSubprocess,
                 "unsupported_boolean_op",
             );
-            return;
-        }
-        if flags.in_comprehension {
+        } else if flags.in_comprehension {
             self.mark_fallback(
                 id,
                 PythonSchemataSiteMode::FallbackInMemory,
                 "comprehension_edge_case",
             );
-            return;
-        }
-        let rhs_unsafe = node
+        } else if node
             .child_by_field_name("right")
-            .is_some_and(|rhs| has_lambda_incompatible_node(rhs, self.source));
-        if rhs_unsafe {
+            .is_some_and(|rhs| has_lambda_incompatible_node(rhs, self.source))
+        {
             self.mark_fallback(
                 id,
                 PythonSchemataSiteMode::FallbackInMemory,
@@ -521,7 +500,10 @@ impl<'a> PyRewriteCtx<'a> {
     fn classify_fallbacks(&mut self, root: Node<'_>) {
         let mut stack = vec![(root, ScopeFlags::ROOT)];
         while let Some((node, flags)) = stack.pop() {
-            if !self.has_active_site_in(node.start_byte(), node.end_byte()) {
+            if !self
+                .span_index
+                .has_active_site_in(node.start_byte(), node.end_byte())
+            {
                 continue;
             }
             if let Some((id, _)) = self.active_site_at(node) {
@@ -534,39 +516,21 @@ impl<'a> PyRewriteCtx<'a> {
                 stack.push((child, child_scope_flags(node, child, flags)));
             }
         }
-        self.rebuild_sorted_spans();
-    }
-
-    fn splice_range(
-        &self,
-        range_start: usize,
-        range_end: usize,
-        mut edits: Vec<(usize, usize, String)>,
-    ) -> String {
-        edits.sort_by_key(|(s, e, _)| (*s, *e));
-        let mut out = String::with_capacity((range_end - range_start) + 64);
-        let mut cursor = range_start;
-        for (start, end, replacement) in edits {
-            if start < cursor || end > range_end {
-                continue;
-            }
-            out.push_str(&self.source[cursor..start]);
-            out.push_str(&replacement);
-            cursor = end;
-        }
-        out.push_str(&self.source[cursor..range_end]);
-        out
+        self.rebuild_span_index();
     }
 
     fn rewrite_children(&mut self, node: Node<'_>) -> String {
         let mut edits = Vec::new();
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            if self.has_active_site_in(child.start_byte(), child.end_byte()) {
+            if self
+                .span_index
+                .has_active_site_in(child.start_byte(), child.end_byte())
+            {
                 edits.push((child.start_byte(), child.end_byte(), self.rewrite_node(child)));
             }
         }
-        self.splice_range(node.start_byte(), node.end_byte(), edits)
+        splice_range(self.source, node.start_byte(), node.end_byte(), edits)
     }
 
     fn rewrite_binary_pair(
@@ -583,12 +547,28 @@ impl<'a> PyRewriteCtx<'a> {
         format!("({helper}({id}, {lhs}, {rhs}))")
     }
 
+    fn rewrite_binary(&mut self, node: Node<'_>) -> Option<String> {
+        let op = binary_operator_node(node)?;
+        let left = node.child_by_field_name("left")?;
+        let right = node.child_by_field_name("right")?;
+        let (id, site) = self.active_site_at(op)?;
+        let helper = lookup_op_helper(BINARY_HELPERS, &site.original, &site.mutant)?;
+        Some(self.rewrite_binary_pair(left, right, id, helper))
+    }
+
+    fn rewrite_comparison(&mut self, node: Node<'_>) -> Option<String> {
+        let (left, op, right) = comparison_parts(node)?;
+        let (id, site) = self.active_site_at(op)?;
+        let helper = lookup_op_helper(BINARY_HELPERS, &site.original, &site.mutant)?;
+        Some(self.rewrite_binary_pair(left, right, id, helper))
+    }
+
     fn rewrite_boolean(&mut self, node: Node<'_>) -> Option<String> {
         let op = node.child_by_field_name("operator")?;
         let left = node.child_by_field_name("left")?;
         let right = node.child_by_field_name("right")?;
         let (id, site) = self.active_site_at(op)?;
-        let helper = lookup_helper(BOOLEAN_HELPERS, &site.original, &site.mutant)?;
+        let helper = lookup_op_helper(BOOLEAN_HELPERS, &site.original, &site.mutant)?;
         let lhs = self.rewrite_node(left);
         let rhs = self.rewrite_node(right);
         self.used_ids.insert(id);
@@ -598,10 +578,7 @@ impl<'a> PyRewriteCtx<'a> {
 
     fn rewrite_unary(&mut self, node: Node<'_>) -> Option<String> {
         let arg = node.child_by_field_name("argument")?;
-        let mut cursor = node.walk();
-        let op = node
-            .children(&mut cursor)
-            .find(|c| c.end_byte() <= arg.start_byte() && !c.is_extra())?;
+        let op = unary_operator_node(node)?;
         let (id, site) = self.active_site_at(op)?;
         let helper = match (node.kind(), site.original.as_str(), site.mutant.as_str()) {
             ("not_operator", "not", "") => "_ub_mut_not",
@@ -630,34 +607,33 @@ impl<'a> PyRewriteCtx<'a> {
         Some(format!("(_ub_mut_lit({id}, {}, {}))", site.original, site.mutant))
     }
 
-    fn rewrite_node(&mut self, node: Node<'_>) -> String {
-        if !self.has_active_site_in(node.start_byte(), node.end_byte()) {
-            return node_text(self.source, node).to_string();
-        }
-        let rewritten = match node.kind() {
-            "binary_operator" => (|| {
-                let op = node.child_by_field_name("operator")?;
-                let left = node.child_by_field_name("left")?;
-                let right = node.child_by_field_name("right")?;
-                let (id, site) = self.active_site_at(op)?;
-                let helper = lookup_helper(BINARY_HELPERS, &site.original, &site.mutant)?;
-                Some(self.rewrite_binary_pair(left, right, id, helper))
-            })(),
-            "comparison_operator" => comparison_parts(node).and_then(|(left, op, right)| {
-                let (id, site) = self.active_site_at(op)?;
-                let helper = lookup_helper(BINARY_HELPERS, &site.original, &site.mutant)?;
-                Some(self.rewrite_binary_pair(left, right, id, helper))
-            }),
+    fn try_rewrite_kind(&mut self, node: Node<'_>) -> Option<String> {
+        match node.kind() {
+            "binary_operator" => self.rewrite_binary(node),
+            "comparison_operator" => self.rewrite_comparison(node),
             "boolean_operator" => self.rewrite_boolean(node),
             "not_operator" | "unary_operator" => self.rewrite_unary(node),
             "true" | "false" | "integer" => self.rewrite_literal(node),
             _ => None,
-        };
-        rewritten.unwrap_or_else(|| self.rewrite_children(node))
+        }
+    }
+
+    fn rewrite_node(&mut self, node: Node<'_>) -> String {
+        if !self
+            .span_index
+            .has_active_site_in(node.start_byte(), node.end_byte())
+        {
+            return node_text(self.source, node).to_string();
+        }
+        self.try_rewrite_kind(node)
+            .unwrap_or_else(|| self.rewrite_children(node))
     }
 }
 
-fn build_site_plans(sites: &[Site], ctx: &PyRewriteCtx<'_>) -> (Vec<PythonSchemataSitePlan>, usize, usize) {
+fn build_site_plans(
+    sites: &[Site],
+    ctx: &PyRewriteCtx<'_>,
+) -> (Vec<PythonSchemataSitePlan>, usize, usize) {
     let mut site_plans = Vec::with_capacity(sites.len());
     let mut schematized_count = 0usize;
     let mut fallback_count = 0usize;

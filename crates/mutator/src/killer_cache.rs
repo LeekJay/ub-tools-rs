@@ -9,10 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use ub_runtime::{
-    CacheDecoder, CacheEncoder, FileStamp, load_cache_file, repo_cache_path, save_cache_file,
-};
+use ub_runtime::{CacheDecoder, CacheEncoder, FileStamp, repo_cache_path};
 
+use crate::cache::{CacheCodec, decode_blob, load_blob, merge_and_cap_map, save_blob};
 use crate::model::Site;
 use crate::path_util::{relative_posix, resolve_path, to_posix};
 use crate::sources::{DiscoverProvider, is_test_path};
@@ -142,6 +141,54 @@ fn is_swift_tests_dir(name: &str) -> bool {
     name.ends_with("Tests")
 }
 
+fn record_test_file_entry(
+    ctx: &TestWalkCtx<'_>,
+    path: &Path,
+    name: &str,
+    in_test_dir: bool,
+    out: &mut Vec<(String, u128, u64)>,
+) -> bool {
+    if !in_test_dir && !ctx.discover.is_test_filename(name) {
+        return true;
+    }
+    if out.len() >= MAX_TEST_FILES {
+        return false;
+    }
+    let Some(stamp) = FileStamp::from_paths(path, 0, 0) else {
+        return false;
+    };
+    let rel = relative_posix(path, ctx.pkg_root).unwrap_or_else(|| to_posix(path));
+    out.push((rel, stamp.mtime_ns, stamp.size));
+    true
+}
+
+fn visit_test_entry(
+    ctx: &TestWalkCtx<'_>,
+    entry: &fs::DirEntry,
+    in_test_dir: bool,
+    out: &mut Vec<(String, u128, u64)>,
+) -> bool {
+    let Ok(file_type) = entry.file_type() else {
+        return true;
+    };
+    let path = entry.path();
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    if file_type.is_dir() {
+        if ctx.skip_dirs.contains(name_str.as_ref()) {
+            return true;
+        }
+        let rel = path.strip_prefix(ctx.pkg_root).unwrap_or(&path);
+        let next_in_test =
+            in_test_dir || is_test_path(rel, ctx.test_dirs) || is_swift_tests_dir(&name_str);
+        return collect_test_entries(ctx, &path, next_in_test, out);
+    }
+    if file_type.is_file() {
+        return record_test_file_entry(ctx, &path, &name_str, in_test_dir, out);
+    }
+    true
+}
+
 fn collect_test_entries(
     ctx: &TestWalkCtx<'_>,
     dir: &Path,
@@ -152,40 +199,9 @@ fn collect_test_entries(
         return true;
     };
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if ctx.skip_dirs.contains(name_str.as_ref()) {
-                continue;
-            }
-            let rel = path.strip_prefix(ctx.pkg_root).unwrap_or(&path);
-            let next_in_test =
-                in_test_dir || is_test_path(rel, ctx.test_dirs) || is_swift_tests_dir(&name_str);
-            if !collect_test_entries(ctx, &path, next_in_test, out) {
-                return false;
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !in_test_dir && !ctx.discover.is_test_filename(&name_str) {
-            continue;
-        }
-        if out.len() >= MAX_TEST_FILES {
+        if !visit_test_entry(ctx, &entry, in_test_dir, out) {
             return false;
         }
-        let Some(stamp) = FileStamp::from_paths(&path, 0, 0) else {
-            return false;
-        };
-        let rel = relative_posix(&path, ctx.pkg_root).unwrap_or_else(|| to_posix(&path));
-        out.push((rel, stamp.mtime_ns, stamp.size));
     }
     true
 }
@@ -348,6 +364,27 @@ fn upsert_entry(list: &mut Vec<KillerEntry>, entry: KillerEntry) -> bool {
     true
 }
 
+impl CacheCodec for KillerCache {
+    type Value = Vec<KillerEntry>;
+    const VERSION: u32 = KILLER_CACHE_SCHEMA_VERSION;
+
+    fn max_files() -> usize {
+        MAX_KILLER_CACHE_FILES
+    }
+
+    fn decode_entry(dec: &mut CacheDecoder<'_>) -> Option<(String, Vec<KillerEntry>)> {
+        decode_file_entries(dec)
+    }
+
+    fn from_map(entries: HashMap<String, Vec<KillerEntry>>) -> Self {
+        Self {
+            entries,
+            dirty: false,
+            pkg_tree_cache: HashMap::new(),
+        }
+    }
+}
+
 impl KillerCache {
     /// Create an empty cache instance.
     pub fn new() -> Self {
@@ -376,31 +413,12 @@ impl KillerCache {
 
     /// Load a killer cache blob from `path`.
     pub fn load_from(path: &Path) -> Self {
-        load_cache_file(path)
-            .and_then(|bytes| Self::decode(&bytes))
-            .unwrap_or_default()
+        load_blob(path)
     }
 
     /// Decode a `UBC1` binary blob, validating schema version, bounds, and `is_eof()`.
     pub fn decode(data: &[u8]) -> Option<Self> {
-        let mut dec = CacheDecoder::new(data, KILLER_CACHE_SCHEMA_VERSION)?;
-        let file_count = dec.read_usize()?;
-        if file_count > MAX_KILLER_CACHE_FILES {
-            return None;
-        }
-        let mut entries = HashMap::with_capacity(file_count.min(MAX_PREALLOC));
-        for _ in 0..file_count {
-            let (key, list) = decode_file_entries(&mut dec)?;
-            entries.insert(key, list);
-        }
-        if !dec.is_eof() {
-            return None;
-        }
-        Some(Self {
-            entries,
-            dirty: false,
-            pkg_tree_cache: HashMap::new(),
-        })
+        decode_blob(data)
     }
 
     /// Encode all cached kill records deterministically.
@@ -530,37 +548,12 @@ impl KillerCache {
 
     /// Bound total indexed files to `max_files`, preferring `active_keys` first.
     pub fn cap_files(&mut self, active_keys: &HashSet<String>, max_files: usize) {
-        if self.entries.len() <= max_files {
-            return;
-        }
-        let mut active: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| active_keys.contains(k.as_str()))
-            .cloned()
-            .collect();
-        active.sort_unstable();
-        active.truncate(max_files);
-        let remaining = max_files.saturating_sub(active.len());
-        let mut inactive: Vec<String> = if remaining > 0 {
-            self.entries
-                .keys()
-                .filter(|k| !active_keys.contains(k.as_str()))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        inactive.sort_unstable();
-        inactive.truncate(remaining);
-        let keep: HashSet<String> = active.into_iter().chain(inactive).collect();
-        self.entries.retain(|k, _| keep.contains(k));
+        merge_and_cap_map(&mut self.entries, std::iter::empty(), active_keys, max_files);
     }
 
     /// Persist atomically to `path`.
     pub fn save_to(&self, path: &Path) {
-        let bytes = self.encode();
-        save_cache_file(path, &bytes);
+        save_blob(path, &self.encode());
     }
 
     /// Persist once to the repo cache path iff new kills were recorded; returns `true` when written.

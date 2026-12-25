@@ -268,16 +268,8 @@ def extract_failing_sites(data: dict | None) -> list[dict]:
     return failing
 
 
-def check_mutator(
-    root: pathlib.Path,
-    args: argparse.Namespace,
-    crapper_fresh_cov: bool = False,
-) -> dict:
-    """Run targeted mutator checks when --mutate-changed or --mutate-lines is set."""
-    if not args.mutate_changed and not args.mutate_lines:
-        return {"status": "NOT_RUN", "reason": "mutation not requested for this run"}
-    if shutil.which("mutator") is None:
-        return missing_tool_result("mutator")
+def _build_mutator_cmd(args: argparse.Namespace, reused_coverage: bool) -> list[str]:
+    """Assemble the targeted mutator CLI command from parsed arguments."""
     cmd = ["mutator", "--json", "--no-metrics"]
     if args.mutate_lines:
         cmd.extend(["--lines", args.mutate_lines])
@@ -287,21 +279,33 @@ def check_mutator(
         cmd.append("--changed-lines")
         if args.base:
             cmd.extend(["--base", args.base])
-    reused_coverage = bool(args.reuse_coverage or crapper_fresh_cov)
     if reused_coverage:
         cmd.append("--use-existing-coverage")
     if args.no_cache:
         cmd.append("--no-cache")
-    rc, data, err = run_tool(cmd, root)
-    summary = (data or {}).get("summary", {})
-    ok = (
-        rc == 0
-        and data is not None
-        and not summary.get("baseline_failed", True)
-        and summary.get("executed_survived", 1) == 0
+    return cmd
+
+
+def _mutator_run_passed(rc: int, data: dict | None, summary: dict) -> bool:
+    """Return True iff mutator exited 0 with clean baseline and zero bad sites."""
+    if rc != 0 or data is None or summary.get("baseline_failed", True):
+        return False
+    return (
+        summary.get("executed_survived", 1) == 0
         and summary.get("executed_timeout", 1) == 0
         and summary.get("uncovered", 1) == 0
     )
+
+
+def _format_mutator_result(
+    rc: int,
+    data: dict | None,
+    err: str,
+    reused_coverage: bool,
+) -> dict:
+    """Format the mutator gate check payload from subprocess output."""
+    summary = (data or {}).get("summary", {})
+    ok = _mutator_run_passed(rc, data, summary)
     return {
         "status": "PASS" if ok else "FAIL",
         "rc": rc,
@@ -310,9 +314,22 @@ def check_mutator(
         "survived": summary.get("executed_survived"),
         "timeout": summary.get("executed_timeout"),
         "uncovered": summary.get("uncovered"),
-        "failing_sites": extract_failing_sites(data) if not ok else [],
-        "stderr": err[:240] if not ok and err else "",
+        "failing_sites": [] if ok else extract_failing_sites(data),
+        "stderr": "" if ok or not err else err[:240],
     }
+
+
+def check_mutator(root: pathlib.Path, args: argparse.Namespace) -> dict:
+    """Run targeted mutator checks when --mutate-changed or --mutate-lines is set."""
+    if not args.mutate_changed and not args.mutate_lines:
+        return {"status": "NOT_RUN", "reason": "mutation not requested for this run"}
+    if shutil.which("mutator") is None:
+        return missing_tool_result("mutator")
+    crapper_fresh_cov = bool(getattr(args, "_crapper_fresh_cov", False))
+    reused_coverage = bool(args.reuse_coverage or crapper_fresh_cov)
+    cmd = _build_mutator_cmd(args, reused_coverage)
+    rc, data, err = run_tool(cmd, root)
+    return _format_mutator_result(rc, data, err, reused_coverage)
 
 
 def compute_overall(checks: dict[str, dict], mutation_requested: bool) -> str:
@@ -354,20 +371,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run all gates, emit JSON summary, and exit 0 only on overall PASS."""
-    args = parse_args(argv)
-    root = pathlib.Path(args.root).resolve()
+def _is_crapper_cov_fresh(crapper_result: dict) -> bool:
+    """Return True when crapper produced fresh coverage data in this run."""
+    return (
+        crapper_result["status"] not in ("NOT_RUN", "INCOMPLETE")
+        and not crapper_result.get("stale_coverage")
+    )
+
+
+def _run_checks(root: pathlib.Path, args: argparse.Namespace) -> dict[str, dict]:
+    """Execute all four quality-gate checks, propagating fresh crapper coverage."""
     checks = {
         "bouncer": check_bouncer(root, args),
         "crapper": check_crapper(root, args),
         "dryer": check_dryer(root, args),
     }
-    crapper_fresh_cov = (
-        checks["crapper"]["status"] not in ("NOT_RUN", "INCOMPLETE")
-        and not checks["crapper"].get("stale_coverage")
-    )
-    checks["mutator"] = check_mutator(root, args, crapper_fresh_cov=crapper_fresh_cov)
+    setattr(args, "_crapper_fresh_cov", _is_crapper_cov_fresh(checks["crapper"]))
+    checks["mutator"] = check_mutator(root, args)
+    return checks
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run all gates, emit JSON summary, and exit 0 only on overall PASS."""
+    args = parse_args(argv)
+    root = pathlib.Path(args.root).resolve()
+    checks = _run_checks(root, args)
     mutation_requested = bool(args.mutate_changed or args.mutate_lines)
     overall = compute_overall(checks, mutation_requested)
     print(json.dumps({"overall": overall, "checks": checks}, indent=2, ensure_ascii=False))

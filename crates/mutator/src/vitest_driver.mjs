@@ -453,21 +453,33 @@ function readTestDurationMs(tc) {
   return tcDiag ? Number(tcDiag.duration) || 0 : 0;
 }
 
+function addMetaIds(targetSet, values) {
+  for (const id of collectNumericIds(values)) targetSet.add(id);
+}
+
+function buildTestDiagEntry(tc, meta) {
+  return {
+    id: tc.id ? String(tc.id) : '',
+    fullName: String(tc.fullName || tc.name || ''),
+    durationMs: readTestDurationMs(tc),
+    hits: collectNumericIds(meta?.__mutHits),
+    infects: collectNumericIds(meta?.__mutInfects),
+  };
+}
+
 function extractTestDiag(tc, moduleHitsSet, moduleInfectsSet) {
   const meta = typeof tc.meta === 'function' ? tc.meta() : null;
-  for (const id of collectNumericIds(meta?.__mutModuleHits)) moduleHitsSet.add(id);
-  for (const id of collectNumericIds(meta?.__mutModuleInfects)) moduleInfectsSet.add(id);
-  const fullName = tc.fullName || tc.name || '';
+  addMetaIds(moduleHitsSet, meta?.__mutModuleHits);
+  addMetaIds(moduleInfectsSet, meta?.__mutModuleInfects);
   return {
     concurrent: Boolean(tc.options?.concurrent === true),
-    entry: {
-      id: tc.id ? String(tc.id) : '',
-      fullName: String(fullName),
-      durationMs: readTestDurationMs(tc),
-      hits: collectNumericIds(meta?.__mutHits),
-      infects: collectNumericIds(meta?.__mutInfects),
-    },
+    entry: buildTestDiagEntry(tc, meta),
   };
+}
+
+function readModuleTests(mod) {
+  if (!mod.children || typeof mod.children.allTests !== 'function') return [];
+  return mod.children.allTests();
 }
 
 function extractSingleSpecDiag(mod, cwd) {
@@ -475,10 +487,9 @@ function extractSingleSpecDiag(mod, cwd) {
   const moduleInfectsSet = new Set();
   let hasConcurrent = false;
   const tests = [];
-  const allTests = mod.children && typeof mod.children.allTests === 'function' ? mod.children.allTests() : [];
-  for (const tc of allTests) {
+  for (const tc of readModuleTests(mod)) {
     const parsed = extractTestDiag(tc, moduleHitsSet, moduleInfectsSet);
-    if (parsed.concurrent) hasConcurrent = true;
+    hasConcurrent = hasConcurrent || parsed.concurrent;
     tests.push(parsed.entry);
   }
   return {
@@ -894,35 +905,41 @@ async function runSpecsWithFallback(runSpecs, routed, msg) {
   return summarizeRun(await vitest.runTestSpecifications(fullSpecs, false), vitest);
 }
 
+function copyNonEmptyArray(extra, key, values) {
+  if (Array.isArray(values) && values.length > 0) extra[key] = values;
+}
+
+function attachFailureDetails(extra, summary, routed, disableBail) {
+  const failingId = findFailingModuleId(summary.testModules);
+  if (failingId) extra.failingSpecRel = toRelPosix(failingId, workerCwd);
+  if (summary.failingTestId) extra.failingTestId = summary.failingTestId;
+  copyNonEmptyArray(extra, 'failingSpecRels', summary.failingSpecRels);
+  copyNonEmptyArray(extra, 'failingTestIds', summary.failingTestIds);
+  if (!routed && !disableBail) promoteFailingSpec(specs, summary.testModules);
+}
+
+function attachRunDiagnostics(extra, summary, msg) {
+  extra.specDiagnostics = extractSpecDiagnostics(summary.testModules, workerCwd);
+  if (msg.sortShortestFirst === true) sortSpecsShortestFirst(specs, extra.specDiagnostics, workerCwd);
+}
+
 function buildRunExtra(summary, routed, msg) {
   const extra = {};
-  if (!summary.passed) {
-    const failingId = findFailingModuleId(summary.testModules);
-    if (failingId) extra.failingSpecRel = toRelPosix(failingId, workerCwd);
-    if (summary.failingTestId) extra.failingTestId = summary.failingTestId;
-    if (Array.isArray(summary.failingSpecRels) && summary.failingSpecRels.length > 0) {
-      extra.failingSpecRels = summary.failingSpecRels;
-    }
-    if (Array.isArray(summary.failingTestIds) && summary.failingTestIds.length > 0) {
-      extra.failingTestIds = summary.failingTestIds;
-    }
-    if (!routed && !msg.disableBail) promoteFailingSpec(specs, summary.testModules);
-  }
-  if (msg.collectDiagnostics === true) {
-    extra.specDiagnostics = extractSpecDiagnostics(summary.testModules, workerCwd);
-    if (msg.sortShortestFirst === true) sortSpecsShortestFirst(specs, extra.specDiagnostics, workerCwd);
-  }
+  if (!summary.passed) attachFailureDetails(extra, summary, routed, msg.disableBail);
+  if (msg.collectDiagnostics === true) attachRunDiagnostics(extra, summary, msg);
   return extra;
+}
+
+function pushBailTarget(targets, cfg) {
+  if (cfg) targets.push([cfg, cfg.bail]);
 }
 
 function snapshotBailTargets(vitestInstance) {
   const targets = [];
-  if (vitestInstance.config) targets.push([vitestInstance.config, vitestInstance.config.bail]);
+  pushBailTarget(targets, vitestInstance.config);
   for (const project of vitestInstance.projects || []) {
-    if (project && project.config) targets.push([project.config, project.config.bail]);
-    if (project && project.serializedConfig) {
-      targets.push([project.serializedConfig, project.serializedConfig.bail]);
-    }
+    pushBailTarget(targets, project?.config);
+    pushBailTarget(targets, project?.serializedConfig);
   }
   return targets;
 }

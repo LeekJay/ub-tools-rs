@@ -86,6 +86,32 @@ class GateCheckCoverageReuseTests(unittest.TestCase):
         self.assertIn("--use-existing-coverage", cmd_req)
         self.assertTrue(payload_req["checks"]["mutator"]["reused_coverage"])
 
+    def test_mutator_lines_path_base_no_cache_and_failure_branches(self) -> None:
+        args = gate_check.parse_args(["--mutate-lines", "12,15", "--mutate-path", "src/a.py", "--no-cache"])
+        cmd = gate_check._build_mutator_cmd(args, reused_coverage=False)
+        self.assertEqual(cmd, ["mutator", "--json", "--no-metrics", "--lines", "12,15", "src/a.py", "--no-cache"])
+
+        base_args = gate_check.parse_args(["--mutate-changed", "--base", "HEAD~1"])
+        self.assertIn("--base", gate_check._build_mutator_cmd(base_args, reused_coverage=True))
+        self.assertIn("--use-existing-coverage", gate_check._build_mutator_cmd(base_args, reused_coverage=True))
+
+        fail_payload = {
+            "version": 1,
+            "tool": "mutator",
+            "summary": {"baseline_failed": False, "executed_killed": 1, "executed_survived": 1, "executed_timeout": 0, "uncovered": 0},
+            "sites": [{"file": "src/a.py", "line": 12, "form_id": "f", "description": "+ -> -", "outcome": "survived"}],
+        }
+        res = gate_check._format_mutator_result(3, fail_payload, "boom", reused_coverage=True)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(len(res["failing_sites"]), 1)
+        self.assertEqual(res["stderr"], "boom")
+        self.assertFalse(gate_check._mutator_run_passed(0, None, {}))
+
+        idle_args = gate_check.parse_args([])
+        self.assertEqual(gate_check.check_mutator(pathlib.Path("."), idle_args)["status"], "NOT_RUN")
+        with mock.patch.object(gate_check.shutil, "which", return_value=None):
+            self.assertEqual(gate_check.check_mutator(pathlib.Path("."), base_args)["status"], "NOT_RUN")
+
 
 if __name__ == "__main__":
     unittest.main()

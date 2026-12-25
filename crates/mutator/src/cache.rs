@@ -106,17 +106,20 @@ fn decode_site(dec: &mut CacheDecoder<'_>) -> Option<Site> {
     })
 }
 
-trait CacheCodec: Sized {
+pub(crate) trait CacheCodec: Sized {
     type Value;
     const VERSION: u32;
+    fn max_files() -> usize {
+        MAX_CACHED_FILES
+    }
     fn decode_entry(dec: &mut CacheDecoder<'_>) -> Option<(String, Self::Value)>;
     fn from_map(entries: HashMap<String, Self::Value>) -> Self;
 }
 
-fn decode_blob<C: CacheCodec>(data: &[u8]) -> Option<C> {
+pub(crate) fn decode_blob<C: CacheCodec>(data: &[u8]) -> Option<C> {
     let mut dec = CacheDecoder::new(data, C::VERSION)?;
     let count = dec.read_usize()?;
-    if count > MAX_CACHED_FILES {
+    if count > C::max_files() {
         return None;
     }
     let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC));
@@ -128,6 +131,55 @@ fn decode_blob<C: CacheCodec>(data: &[u8]) -> Option<C> {
         return None;
     }
     Some(C::from_map(entries))
+}
+
+pub(crate) fn load_blob<C: CacheCodec + Default>(path: &Path) -> C {
+    load_cache_file(path)
+        .and_then(|bytes| decode_blob(&bytes))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_blob(path: &Path, bytes: &[u8]) {
+    save_cache_file(path, bytes);
+}
+
+pub(crate) fn merge_and_cap_map<V, I>(
+    entries: &mut HashMap<String, V>,
+    updates: I,
+    active_keys: &HashSet<String>,
+    max_files: usize,
+) where
+    I: IntoIterator<Item = (String, V)>,
+{
+    for (key, entry) in updates {
+        entries.insert(key, entry);
+    }
+    if entries.len() <= max_files {
+        return;
+    }
+    let mut active: Vec<String> = entries
+        .keys()
+        .filter(|k| active_keys.contains(k.as_str()))
+        .cloned()
+        .collect();
+    active.sort_unstable();
+    active.truncate(max_files);
+
+    let remaining = max_files.saturating_sub(active.len());
+    let mut inactive: Vec<String> = if remaining > 0 {
+        entries
+            .keys()
+            .filter(|k| !active_keys.contains(k.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    inactive.sort_unstable();
+    inactive.truncate(remaining);
+
+    let keep: HashSet<String> = active.into_iter().chain(inactive).collect();
+    entries.retain(|k, _| keep.contains(k));
 }
 
 impl CacheCodec for SiteCache {
@@ -183,9 +235,7 @@ impl SiteCache {
 
     /// Load a cache file from `path`, returning empty on missing or corrupt blobs.
     pub fn load_from(path: &Path) -> Self {
-        load_cache_file(path)
-            .and_then(|bytes| Self::decode(&bytes))
-            .unwrap_or_default()
+        load_blob(path)
     }
 
     /// Look up cached sites if the stamp, relative `file_key`, and `language` all match.
@@ -240,42 +290,12 @@ impl SiteCache {
     where
         I: IntoIterator<Item = (String, CachedSites)>,
     {
-        for (key, entry) in updates {
-            self.entries.insert(key, entry);
-        }
-        if self.entries.len() <= max_files {
-            return;
-        }
-        let mut active: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| active_keys.contains(k.as_str()))
-            .cloned()
-            .collect();
-        active.sort_unstable();
-        active.truncate(max_files);
-
-        let remaining = max_files.saturating_sub(active.len());
-        let mut inactive: Vec<String> = if remaining > 0 {
-            self.entries
-                .keys()
-                .filter(|k| !active_keys.contains(k.as_str()))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        inactive.sort_unstable();
-        inactive.truncate(remaining);
-
-        let keep: HashSet<String> = active.into_iter().chain(inactive).collect();
-        self.entries.retain(|k, _| keep.contains(k));
+        merge_and_cap_map(&mut self.entries, updates, active_keys, max_files);
     }
 
     /// Persist the cache atomically to `path`.
     pub fn save_to(&self, path: &Path) {
-        let bytes = self.encode();
-        save_cache_file(path, &bytes);
+        save_blob(path, &self.encode());
     }
 
     /// Merge `updates`, cap at `MAX_CACHED_FILES` keeping active run entries first, and save once.
@@ -354,9 +374,7 @@ impl ImportGraphCache {
 
     /// Load an import cache file from `path`, returning empty on missing or corrupt blobs.
     pub fn load_from(path: &Path) -> Self {
-        load_cache_file(path)
-            .and_then(|bytes| Self::decode(&bytes))
-            .unwrap_or_default()
+        load_blob(path)
     }
 
     /// Look up cached relative import specifiers if the file stamp matches.
@@ -406,8 +424,7 @@ impl ImportGraphCache {
 
     /// Persist the import graph cache atomically to `path`.
     pub fn save_to(&self, path: &Path) {
-        let bytes = self.encode();
-        save_cache_file(path, &bytes);
+        save_blob(path, &self.encode());
     }
 }
 

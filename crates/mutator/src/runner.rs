@@ -481,6 +481,28 @@ struct PipeCapture {
     reader_thread: std::thread::JoinHandle<()>,
 }
 
+pub(crate) fn run_process_with_timeout(
+    mut proc: ProcessCommand,
+    timeout: Option<f64>,
+    output_limit: usize,
+) -> std::io::Result<(i32, bool, String)> {
+    let (reader, writer) = std::io::pipe()?;
+    let writer_err = writer.try_clone()?;
+    proc.stdin(Stdio::null())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(writer_err));
+    apply_process_group(&mut proc);
+
+    let mut child = proc.spawn()?;
+    // Drop parent's pipe write ends by dropping `proc` so EOF arrives once child exits.
+    drop(proc);
+
+    let capture = spawn_pipe_capture_with_limit(reader, output_limit);
+    let (code, timed_out) = wait_with_timeout(&mut child, timeout);
+    let (output, _drained) = finish_pipe_capture(capture, &mut child, timed_out);
+    Ok((code, timed_out, output))
+}
+
 fn spawn_pipe_capture_with_limit(mut reader: std::io::PipeReader, limit: usize) -> PipeCapture {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let bytes_ref = Arc::clone(&bytes);
@@ -504,10 +526,6 @@ fn spawn_pipe_capture_with_limit(mut reader: std::io::PipeReader, limit: usize) 
         eof_rx,
         reader_thread,
     }
-}
-
-fn spawn_pipe_capture(reader: std::io::PipeReader) -> PipeCapture {
-    spawn_pipe_capture_with_limit(reader, OUTPUT_CAPTURE_LIMIT_BYTES)
 }
 
 fn finish_pipe_capture(capture: PipeCapture, child: &mut Child, timed_out: bool) -> (String, bool) {
@@ -629,54 +647,21 @@ impl Runner for CommandRunner {
         maybe_cap_cargo_build_jobs(command, &mut environment);
         prefer_worker_sources(cwd, &mut environment);
 
-        let Ok((reader, writer)) = std::io::pipe() else {
-            return CommandResult {
-                code: 127,
-                timed_out: false,
-                seconds: started.elapsed().as_secs_f64(),
-                output: "failed to create output pipe".to_string(),
-            };
-        };
-        let Ok(writer_err) = writer.try_clone() else {
-            return CommandResult {
-                code: 127,
-                timed_out: false,
-                seconds: started.elapsed().as_secs_f64(),
-                output: "failed to clone pipe writer".to_string(),
-            };
-        };
-
         let mut proc = build_process_command(command, cwd);
-        proc.current_dir(cwd)
-            .env_clear()
-            .envs(environment)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(writer))
-            .stderr(Stdio::from(writer_err));
-        apply_process_group(&mut proc);
-
-        let mut child = match proc.spawn() {
-            Ok(child) => child,
-            Err(exc) => {
-                return CommandResult {
-                    code: 127,
-                    timed_out: false,
-                    seconds: started.elapsed().as_secs_f64(),
-                    output: exc.to_string(),
-                };
-            }
-        };
-        // Drop parent's pipe write ends by dropping `proc` so EOF arrives once child exits.
-        drop(proc);
-
-        let capture = spawn_pipe_capture(reader);
-        let (code, timed_out) = wait_with_timeout(&mut child, timeout);
-        let (output, _drained) = finish_pipe_capture(capture, &mut child, timed_out);
-        CommandResult {
-            code,
-            timed_out,
-            seconds: started.elapsed().as_secs_f64(),
-            output,
+        proc.current_dir(cwd).env_clear().envs(environment);
+        match run_process_with_timeout(proc, timeout, OUTPUT_CAPTURE_LIMIT_BYTES) {
+            Ok((code, timed_out, output)) => CommandResult {
+                code,
+                timed_out,
+                seconds: started.elapsed().as_secs_f64(),
+                output,
+            },
+            Err(exc) => CommandResult {
+                code: 127,
+                timed_out: false,
+                seconds: started.elapsed().as_secs_f64(),
+                output: exc.to_string(),
+            },
         }
     }
 }

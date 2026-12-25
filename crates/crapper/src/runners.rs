@@ -167,9 +167,8 @@ pub fn which_program(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn run_shell_with_env(command: &ShellCommand, cwd: &Path, env: &[(&str, &str)]) -> i32 {
-    warn(&format!("+ ({}) {}", cwd.display(), show_command(command)));
-    let status = match command {
+fn build_shell_command(command: &ShellCommand, cwd: &Path) -> Option<Command> {
+    match command {
         ShellCommand::Shell(text) => {
             #[cfg(windows)]
             let mut cmd = {
@@ -185,30 +184,35 @@ fn run_shell_with_env(command: &ShellCommand, cwd: &Path, env: &[(&str, &str)]) 
                 c
             };
             cmd.current_dir(cwd);
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
             ub_runtime::apply_child_priority(&mut cmd);
-            cmd.status()
+            Some(cmd)
         }
         ShellCommand::Args(args) => {
-            let Some((program, rest)) = args.split_first() else {
-                return 127;
-            };
-            let mut cmd = build_command(program, rest, cwd);
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
-            cmd.status()
+            let (program, rest) = args.split_first()?;
+            Some(build_command(program, rest, cwd))
         }
-    };
-    match status {
+    }
+}
+
+fn apply_env_and_status(cmd: &mut Command, env: &[(&str, &str)]) -> i32 {
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    match cmd.status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(exc) => {
             warn(&format!("Coverage command failed to start: {exc}"));
             127
         }
     }
+}
+
+fn run_shell_with_env(command: &ShellCommand, cwd: &Path, env: &[(&str, &str)]) -> i32 {
+    warn(&format!("+ ({}) {}", cwd.display(), show_command(command)));
+    let Some(mut cmd) = build_shell_command(command, cwd) else {
+        return 127;
+    };
+    apply_env_and_status(&mut cmd, env)
 }
 
 pub fn run_shell(command: &ShellCommand, cwd: &Path) -> i32 {
@@ -1385,6 +1389,36 @@ fn resolve_rust_build_jobs(
     Some((cores / 2).clamp(1, 2).to_string())
 }
 
+fn rust_build_jobs_env() -> Option<String> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    resolve_rust_build_jobs(
+        std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
+        std::env::var("UB_TOOLS_RUST_BUILD_JOBS").ok().as_deref(),
+        cores,
+    )
+}
+
+fn run_rust_module_coverage(root: &Path, module: &Path, kind: &str, env: &[(&str, &str)]) {
+    let report = coverage_report(root, module, "rust");
+    if let Some(parent) = report.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    remove_file(&report);
+    let code = run_shell_with_env(
+        &ShellCommand::Args(rust_coverage_command(kind, &report)),
+        module,
+        env,
+    );
+    if code != 0 {
+        warn(&format!(
+            "Rust coverage exited {code} in {}. Rust coverage will score 0%.",
+            module.display()
+        ));
+    }
+}
+
 fn cover_rust(root: &Path, files: &[PathBuf]) {
     let modules = rust_modules(root, files);
     if modules.is_empty() {
@@ -1394,35 +1428,13 @@ fn cover_rust(root: &Path, files: &[PathBuf]) {
     let Some(kind) = rust_kind() else {
         return;
     };
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let jobs = resolve_rust_build_jobs(
-        std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
-        std::env::var("UB_TOOLS_RUST_BUILD_JOBS").ok().as_deref(),
-        cores,
-    );
+    let jobs = rust_build_jobs_env();
     let env_storage: Vec<(&str, &str)> = jobs
         .as_deref()
         .map(|v| vec![("CARGO_BUILD_JOBS", v)])
         .unwrap_or_default();
     for module in modules {
-        let report = coverage_report(root, &module, "rust");
-        if let Some(parent) = report.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        remove_file(&report);
-        let code = run_shell_with_env(
-            &ShellCommand::Args(rust_coverage_command(kind, &report)),
-            &module,
-            &env_storage,
-        );
-        if code != 0 {
-            warn(&format!(
-                "Rust coverage exited {code} in {}. Rust coverage will score 0%.",
-                module.display()
-            ));
-        }
+        run_rust_module_coverage(root, &module, kind, &env_storage);
     }
 }
 
@@ -1543,6 +1555,24 @@ pub fn run_coverage(root: &Path, files: &[PathBuf], command: Option<&str>) -> i3
     run_coverage_scoped(root, files, command, false)
 }
 
+fn run_override_coverage(root: &Path, cmd: &str) -> i32 {
+    let code = run_shell(&ShellCommand::Shell(cmd.to_string()), root);
+    if code != 0 {
+        warn(&format!(
+            "Coverage command exited {code}. Reports already on disk will not be read."
+        ));
+    }
+    code
+}
+
+fn present_languages(files: &[PathBuf]) -> BTreeSet<&'static str> {
+    let mut present: BTreeSet<&'static str> = files.iter().filter_map(|f| language_of(f)).collect();
+    if present.contains("vue") {
+        present.insert("typescript");
+    }
+    present
+}
+
 pub fn run_coverage_scoped(
     root: &Path,
     files: &[PathBuf],
@@ -1551,19 +1581,9 @@ pub fn run_coverage_scoped(
 ) -> i32 {
     let root = resolve_path(root);
     if let Some(cmd) = command.filter(|s| !s.is_empty()) {
-        let code = run_shell(&ShellCommand::Shell(cmd.to_string()), &root);
-        if code != 0 {
-            warn(&format!(
-                "Coverage command exited {code}. Reports already on disk will not be read."
-            ));
-        }
-        return code;
+        return run_override_coverage(&root, cmd);
     }
-
-    let mut present: BTreeSet<&str> = files.iter().filter_map(|f| language_of(f)).collect();
-    if present.contains("vue") {
-        present.insert("typescript");
-    }
+    let present = present_languages(files);
     for lang in [
         "clojure",
         "java",
@@ -1684,5 +1704,29 @@ mod tests {
             resolve_rust_build_jobs(Some("  "), Some(""), 16),
             Some("2".into())
         );
+    }
+
+    #[test]
+    fn run_shell_with_env_and_scoped_coverage_dispatch_helpers() {
+        let root = temp_dir("shell_helpers");
+        assert_eq!(run_shell_with_env(&ShellCommand::Args(Vec::new()), &root, &[]), 127);
+        assert_eq!(
+            run_shell_with_env(
+                &ShellCommand::Args(vec!["__missing_ub_cov_bin__".into()]),
+                &root,
+                &[("UB_COV_PROBE", "1")],
+            ),
+            127
+        );
+        let ok_cmd = if cfg!(windows) { "exit /b 0" } else { "true" };
+        let fail_cmd = if cfg!(windows) { "exit /b 7" } else { "exit 7" };
+        assert_eq!(run_coverage_scoped(&root, &[], Some(ok_cmd), true), 0);
+        assert_eq!(run_coverage_scoped(&root, &[], Some(fail_cmd), false), 7);
+        assert_eq!(run_coverage_scoped(&root, &[], Some(""), true), 0);
+        assert!(present_languages(&[root.join("App.vue")]).contains("typescript"));
+        assert!(!present_languages(&[root.join("notes.txt")]).contains("rust"));
+        cover_rust(&root, &[root.join("orphan.rs")]);
+        let _ = rust_build_jobs_env();
+        let _ = fs::remove_dir_all(&root);
     }
 }

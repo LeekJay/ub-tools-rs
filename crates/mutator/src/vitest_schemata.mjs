@@ -215,28 +215,33 @@ export function cleanLeakedGlobals(rt, snap) {
   return cleaned;
 }
 
-export function syncActiveMutantGlobal(rt) {
-  const ws = rt.__vitest_worker__;
-  const pc = ws && ws.providedContext;
-  if (pc && pc.__mutator_active__ !== undefined) {
-    rt.__MUTATOR_ACTIVE__ = pc.__mutator_active__;
-  } else if (rt.__MUTATOR_ACTIVE__ === undefined) {
-    rt.__MUTATOR_ACTIVE__ = 0;
+function readActiveId(pc, current) {
+  if (pc && pc.__mutator_active__ !== undefined) return pc.__mutator_active__;
+  return current === undefined ? 0 : current;
+}
+
+function toActiveIdSet(rawIds) {
+  if (Array.isArray(rawIds)) return rawIds.length > 0 ? new Set(rawIds) : undefined;
+  if (rawIds instanceof Set) return rawIds.size > 0 ? rawIds : undefined;
+  if (rawIds && typeof rawIds === 'object') {
+    return Object.keys(rawIds).length > 0 ? rawIds : undefined;
   }
-  const rawIds = pc ? pc.__mutator_active_ids__ : undefined;
-  if (Array.isArray(rawIds) && rawIds.length > 0) {
-    rt.__MUTATOR_ACTIVE_SET__ = new Set(rawIds);
-  } else if (rawIds instanceof Set && rawIds.size > 0) {
-    rt.__MUTATOR_ACTIVE_SET__ = rawIds;
-  } else if (rawIds && typeof rawIds === 'object' && Object.keys(rawIds).length > 0) {
-    rt.__MUTATOR_ACTIVE_SET__ = rawIds;
-  } else {
-    rt.__MUTATOR_ACTIVE_SET__ = undefined;
-  }
+  return undefined;
+}
+
+function syncProbingHooks(rt, pc) {
   if (!pc || pc.__mutator_probing__ !== true) {
     rt.__MUTATOR_HIT__ = undefined;
     rt.__MUTATOR_INFECT__ = undefined;
   }
+}
+
+export function syncActiveMutantGlobal(rt) {
+  const ws = rt.__vitest_worker__;
+  const pc = ws && ws.providedContext;
+  rt.__MUTATOR_ACTIVE__ = readActiveId(pc, rt.__MUTATOR_ACTIVE__);
+  rt.__MUTATOR_ACTIVE_SET__ = toActiveIdSet(pc ? pc.__mutator_active_ids__ : undefined);
+  syncProbingHooks(rt, pc);
 }
 
 export function runStateGuardStep(rt) {
@@ -280,6 +285,9 @@ const STATE_GUARD_SERIALIZED = [
   restoreWindowDescriptor,
   resetWindowState,
   cleanLeakedGlobals,
+  readActiveId,
+  toActiveIdSet,
+  syncProbingHooks,
   syncActiveMutantGlobal,
   runStateGuardStep,
 ];
@@ -774,24 +782,43 @@ export function applySchemataPostInit(instance, state, customPoolRunner) {
   }
 }
 
-export function provideActiveMutant(vitestInstance, activeId, probing = false, activeIds = null) {
-  const value = typeof activeId === 'number' ? activeId : 0;
+function normalizeActiveIds(activeIds) {
+  if (!Array.isArray(activeIds)) return [];
+  return activeIds.filter((n) => typeof n === 'number' && n > 0);
+}
+
+function normalizeProvideTarget(activeId) {
+  if (Array.isArray(activeId)) {
+    return { value: 0, ids: normalizeActiveIds(activeId) };
+  }
+  if (activeId && typeof activeId === 'object') {
+    const ids = normalizeActiveIds(activeId.ids);
+    const value = ids.length > 0 ? 0 : (typeof activeId.id === 'number' ? activeId.id : 0);
+    return { value, ids };
+  }
+  return { value: typeof activeId === 'number' ? activeId : 0, ids: [] };
+}
+
+function provideOnTarget(target, value, ids, isProbing) {
+  if (!target || typeof target.provide !== 'function') return;
+  target.provide('__mutator_active__', value);
+  target.provide('__mutator_active_ids__', ids);
+  target.provide('__mutator_probing__', isProbing);
+}
+
+function provideMutantState(vitestInstance, value, ids, probing) {
   const isProbing = Boolean(probing);
-  const ids = Array.isArray(activeIds) ? activeIds.filter((n) => typeof n === 'number' && n > 0) : [];
   globalThis.__MUTATOR_ACTIVE__ = value;
   globalThis.__MUTATOR_ACTIVE_SET__ = ids.length > 0 ? new Set(ids) : undefined;
-  if (typeof vitestInstance.provide === 'function') {
-    vitestInstance.provide('__mutator_active__', value);
-    vitestInstance.provide('__mutator_active_ids__', ids);
-    vitestInstance.provide('__mutator_probing__', isProbing);
-  }
+  provideOnTarget(vitestInstance, value, ids, isProbing);
   for (const project of vitestInstance.projects || []) {
-    if (project && typeof project.provide === 'function') {
-      project.provide('__mutator_active__', value);
-      project.provide('__mutator_active_ids__', ids);
-      project.provide('__mutator_probing__', isProbing);
-    }
+    provideOnTarget(project, value, ids, isProbing);
   }
+}
+
+export function provideActiveMutant(vitestInstance, activeId, probing = false) {
+  const { value, ids } = normalizeProvideTarget(activeId);
+  provideMutantState(vitestInstance, value, ids, probing);
 }
 
 function resolveFallbackEntry(state, msg, cwd) {
@@ -823,13 +850,19 @@ function transitionFallbackEntries(state, msg, cwd, hasFallback) {
   return invalidated;
 }
 
+function resolveRunActiveState(msg, hasFallback) {
+  if (hasFallback) return { value: 0, ids: [] };
+  const ids = normalizeActiveIds(msg.activeMutantIds);
+  const value = ids.length > 0 ? 0 : (msg.activeMutantId ?? 0);
+  return { value, ids };
+}
+
 export async function prepareSchemataRun({ vitest, state, poolCtrl, msg, cwd, resetFn, clearStateFn }) {
   const hasFallback = typeof msg.fallbackSource === 'string';
   const invalidated = transitionFallbackEntries(state, msg, cwd, hasFallback);
   const probing = Boolean(msg.probeSetupFile || msg.probing);
-  const activeIds = hasFallback || !Array.isArray(msg.activeMutantIds) ? [] : msg.activeMutantIds;
-  const activeId = hasFallback || activeIds.length > 0 ? 0 : (msg.activeMutantId ?? 0);
-  provideActiveMutant(vitest, activeId, probing, activeIds);
+  const { value, ids } = resolveRunActiveState(msg, hasFallback);
+  provideMutantState(vitest, value, ids, probing);
 
   if (invalidated.length === 0) {
     clearStateFn(vitest.state);

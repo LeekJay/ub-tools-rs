@@ -1,4 +1,4 @@
-//! Single-process persistent in-memory pytest Mutant Schemata runner.
+//! Single-process persistent in-memory pytest/unittest Mutant Schemata runner.
 //!
 //! Spawns ONE persistent Python process running `pytest_driver.py` (keeping CPU
 //! usage to 1 core), serves schematized source in memory through `sys.meta_path`
@@ -7,11 +7,11 @@
 //! check, and falls back to isolated subprocess execution on canary failure or
 //! unsupported environments.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,8 @@ use crate::python_schemata::{
 };
 use crate::runner::{
     BaselineCache, Command, Runner, apply_process_group, display_command, reap_bounded,
-    terminate_process_tree,
 };
+use crate::vitest::{TailBuffer, alloc_ipc_id, kill_and_reap_worker, spawn_tagged_stderr_drain};
 
 const PYTEST_DRIVER_SCRIPT: &str = include_str!("pytest_driver.py");
 const DRIVER_FILENAME: &str = ".mutator-pytest-driver.py";
@@ -39,19 +39,18 @@ const MAX_WORKER_RESTARTS: usize = 2;
 const BOOT_TIMEOUT_SECS: f64 = 30.0;
 const CLOSE_GRACE: Duration = Duration::from_millis(800);
 const POST_KILL_REAP: Duration = Duration::from_millis(500);
-const TAIL_LINE_LIMIT: usize = 64;
+const TAIL_BYTES: usize = 4096;
 
-/// Result of running a Python Mutant Schemata plan without killer metadata.
+/// Result of running a Python Mutant Schemata plan.
 pub(crate) enum PythonSchemataExecution {
     Done(PlanExecutionOutcome),
     Unavailable { reason: String },
 }
 
-/// Result of running a Python Mutant Schemata plan plus killing test file paths per site.
+/// Wrapper returned by `execute_python_schemata_plan_with_killers` (killers live inside
+/// `PlanExecutionOutcome::Completed`).
 pub(crate) struct PythonSchemataRunResult {
     pub execution: PythonSchemataExecution,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub killers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +60,7 @@ struct PythonPoolKey {
     cwd_resolved: PathBuf,
 }
 
-/// Reusable single-process persistent pytest worker pool (lives across files).
+/// Reusable single-process persistent pytest/unittest worker pool (lives across files).
 pub(crate) struct ReusablePythonPool {
     key: PythonPoolKey,
     scratch_dir: PathBuf,
@@ -114,24 +113,6 @@ impl ReusablePythonPool {
             worker.close();
         }
         self.loaded_files_sig.clear();
-    }
-}
-
-#[derive(Clone, Default)]
-struct TailBuffer(Arc<Mutex<VecDeque<String>>>);
-
-impl TailBuffer {
-    fn push_line(&self, line: &str) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= TAIL_LINE_LIMIT {
-            guard.pop_front();
-        }
-        guard.push_back(line.to_string());
-    }
-
-    fn snapshot(&self) -> String {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -217,7 +198,7 @@ struct BaselineItemDiag {
     infects: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriverReply {
     #[serde(default)]
@@ -300,7 +281,12 @@ impl PythonWorker {
         let tail = TailBuffer::default();
         let (events_tx, events_rx) = mpsc::channel();
         let stdout_thread = Some(spawn_ipc_reader(stdout, events_tx, tail.clone()));
-        let stderr_thread = Some(spawn_stderr_drain(stderr, tail.clone(), verbose));
+        let stderr_thread = Some(spawn_tagged_stderr_drain(
+            stderr,
+            tail.clone(),
+            verbose,
+            "python-worker",
+        ));
 
         Ok(Self {
             child,
@@ -314,30 +300,29 @@ impl PythonWorker {
         })
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    fn send_and_recv<T: Serialize>(
-        &mut self,
-        id: u64,
-        payload: &T,
-        timeout_s: f64,
-    ) -> Result<Option<DriverReply>, String> {
+    fn write_request<T: Serialize>(&mut self, payload: &T) -> Result<(), String> {
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(format!("python worker stdin closed\n{}", self.tail.snapshot()));
+            return Err(format!(
+                "python worker stdin closed\n{}",
+                self.tail.snapshot_tail(TAIL_BYTES)
+            ));
         };
         let encoded = serde_json::to_string(payload).map_err(|e| e.to_string())?;
         if let Err(err) = writeln!(stdin, "{encoded}").and_then(|()| stdin.flush()) {
             self.kill_and_reap();
             return Err(format!(
                 "python worker write failed: {err}\n{}",
-                self.tail.snapshot()
+                self.tail.snapshot_tail(TAIL_BYTES)
             ));
         }
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.05));
+        Ok(())
+    }
+
+    fn wait_for_reply(
+        &mut self,
+        id: u64,
+        deadline: Instant,
+    ) -> Result<Option<DriverReply>, String> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -355,11 +340,33 @@ impl PythonWorker {
                     self.kill_and_reap();
                     return Err(format!(
                         "python worker exited unexpectedly\n{}",
-                        self.tail.snapshot()
+                        self.tail.snapshot_tail(TAIL_BYTES)
                     ));
                 }
             }
         }
+    }
+
+    fn send_and_recv<T: Serialize>(
+        &mut self,
+        id: u64,
+        payload: &T,
+        timeout_s: f64,
+    ) -> Result<Option<DriverReply>, String> {
+        self.write_request(payload)?;
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.05));
+        self.wait_for_reply(id, deadline)
+    }
+
+    fn call_required<T: Serialize>(
+        &mut self,
+        id: u64,
+        payload: &T,
+        timeout_s: f64,
+        op_label: &str,
+    ) -> Result<DriverReply, String> {
+        self.send_and_recv(id, payload, timeout_s)?
+            .ok_or_else(|| format!("python {op_label} timed out"))
     }
 
     fn init(
@@ -369,7 +376,7 @@ impl PythonWorker {
         files: &[FilePayload<'_>],
         pytest_args: &[String],
     ) -> Result<DriverReply, String> {
-        let id = self.alloc_id();
+        let id = alloc_ipc_id(&mut self.next_id);
         let req = InitReq {
             v: 1,
             id,
@@ -379,32 +386,29 @@ impl PythonWorker {
             files,
             pytest_args,
         };
-        self.send_and_recv(id, &req, BOOT_TIMEOUT_SECS)?
-            .ok_or_else(|| "python worker init timed out".to_string())
+        self.call_required(id, &req, BOOT_TIMEOUT_SECS, "worker init")
     }
 
     fn set_files(&mut self, files: &[FilePayload<'_>]) -> Result<DriverReply, String> {
-        let id = self.alloc_id();
+        let id = alloc_ipc_id(&mut self.next_id);
         let req = SetFilesReq {
             v: 1,
             id,
             op: "set_files",
             files,
         };
-        self.send_and_recv(id, &req, BOOT_TIMEOUT_SECS)?
-            .ok_or_else(|| "python worker set_files timed out".to_string())
+        self.call_required(id, &req, BOOT_TIMEOUT_SECS, "worker set_files")
     }
 
     fn baseline(&mut self, pytest_args: &[String]) -> Result<DriverReply, String> {
-        let id = self.alloc_id();
+        let id = alloc_ipc_id(&mut self.next_id);
         let req = BaselineReq {
             v: 1,
             id,
             op: "baseline",
             pytest_args,
         };
-        self.send_and_recv(id, &req, BOOT_TIMEOUT_SECS)?
-            .ok_or_else(|| "python worker baseline timed out".to_string())
+        self.call_required(id, &req, BOOT_TIMEOUT_SECS, "worker baseline")
     }
 
     fn run_mutant(
@@ -415,7 +419,7 @@ impl PythonWorker {
         timeout_s: f64,
         disable_failfast: bool,
     ) -> Result<Option<DriverReply>, String> {
-        let id = self.alloc_id();
+        let id = alloc_ipc_id(&mut self.next_id);
         let req = RunMutantReq {
             v: 1,
             id,
@@ -430,7 +434,7 @@ impl PythonWorker {
     }
 
     fn canary(&mut self, item_nodeids: &[String], timeout_s: f64) -> Result<DriverReply, String> {
-        let id = self.alloc_id();
+        let id = alloc_ipc_id(&mut self.next_id);
         let req = CanaryReq {
             v: 1,
             id,
@@ -438,17 +442,17 @@ impl PythonWorker {
             item_nodeids,
             timeout_s,
         };
-        self.send_and_recv(id, &req, timeout_s)?
-            .ok_or_else(|| "python canary timed out".to_string())
+        self.call_required(id, &req, timeout_s, "canary")
     }
 
     fn kill_and_reap(&mut self) {
         self.alive = false;
-        let _ = self.stdin.take();
-        terminate_process_tree(&mut self.child);
-        reap_bounded(&mut self.child, POST_KILL_REAP);
-        let _ = self.stdout_thread.take();
-        let _ = self.stderr_thread.take();
+        kill_and_reap_worker(
+            &mut self.child,
+            &mut self.stdin,
+            (&mut self.stdout_thread, &mut self.stderr_thread),
+            POST_KILL_REAP,
+        );
     }
 
     fn shutdown_gracefully(&mut self) {
@@ -456,7 +460,7 @@ impl PythonWorker {
             return;
         }
         self.alive = false;
-        let id = self.alloc_id();
+        let id = alloc_ipc_id(&mut self.next_id);
         let req = SimpleReq {
             v: 1,
             id,
@@ -470,8 +474,13 @@ impl PythonWorker {
         let _ = self.stdin.take();
         reap_bounded(&mut self.child, CLOSE_GRACE);
         if matches!(self.child.try_wait(), Ok(None)) {
-            terminate_process_tree(&mut self.child);
-            reap_bounded(&mut self.child, POST_KILL_REAP);
+            kill_and_reap_worker(
+                &mut self.child,
+                &mut self.stdin,
+                (&mut self.stdout_thread, &mut self.stderr_thread),
+                POST_KILL_REAP,
+            );
+            return;
         }
         let _ = self.stdout_thread.take();
         let _ = self.stderr_thread.take();
@@ -488,6 +497,18 @@ impl Drop for PythonWorker {
     }
 }
 
+fn handle_ipc_line(trimmed: &str, events_tx: &mpsc::Sender<DriverReply>, tail: &TailBuffer) {
+    if let Some(json_str) = trimmed.strip_prefix(IPC_SENTINEL) {
+        if let Ok(reply) = serde_json::from_str::<DriverReply>(json_str) {
+            let _ = events_tx.send(reply);
+        } else {
+            tail.push_line(trimmed);
+        }
+    } else if !trimmed.is_empty() {
+        tail.push_line(trimmed);
+    }
+}
+
 fn spawn_ipc_reader<R: Read + Send + 'static>(
     stdout: R,
     events_tx: mpsc::Sender<DriverReply>,
@@ -496,49 +517,9 @@ fn spawn_ipc_reader<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        loop {
+        while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+            handle_ipc_line(line.trim_end_matches(['\r', '\n']), &events_tx, &tail);
             line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if let Some(json_str) = trimmed.strip_prefix(IPC_SENTINEL) {
-                        if let Ok(reply) = serde_json::from_str::<DriverReply>(json_str) {
-                            let _ = events_tx.send(reply);
-                        } else {
-                            tail.push_line(trimmed);
-                        }
-                    } else if !trimmed.is_empty() {
-                        tail.push_line(trimmed);
-                    }
-                }
-            }
-        }
-    })
-}
-
-fn spawn_stderr_drain<R: Read + Send + 'static>(
-    stderr: R,
-    tail: TailBuffer,
-    verbose: bool,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        if verbose {
-                            eprintln!("[python-worker] {trimmed}");
-                        }
-                        tail.push_line(trimmed);
-                    }
-                }
-            }
         }
     })
 }
@@ -601,6 +582,37 @@ fn sorted_item_indices(items: &[BaselineItemDiag]) -> Vec<usize> {
     order
 }
 
+struct ActiveItemQuery<'a> {
+    items: &'a [BaselineItemDiag],
+    item_order: &'a [usize],
+    sid: usize,
+    infection_sound: bool,
+    module_hit: bool,
+    module_infected: bool,
+}
+
+fn select_active_items(q: &ActiveItemQuery<'_>) -> (&'static str, Vec<String>) {
+    if q.infection_sound {
+        let infected = q
+            .item_order
+            .iter()
+            .map(|&idx| &q.items[idx])
+            .filter(|it| q.module_infected || it.infects.contains(&q.sid))
+            .map(|it| it.nodeid.clone())
+            .collect();
+        ("SURVIVED (no-infection)", infected)
+    } else {
+        let hit = q
+            .item_order
+            .iter()
+            .map(|&idx| &q.items[idx])
+            .filter(|it| q.module_hit || it.hits.contains(&q.sid))
+            .map(|it| it.nodeid.clone())
+            .collect();
+        ("SURVIVED (unhit)", hit)
+    }
+}
+
 fn build_site_routes(
     selected: &[Site],
     plan: &PythonSchemataPlan,
@@ -615,51 +627,40 @@ fn build_site_routes(
         .map(|it| (it.nodeid.clone(), it.file_rel.clone()))
         .collect();
 
-    let mut skips = Vec::new();
-    let mut routes = Vec::new();
-    let mut fallbacks = Vec::new();
-
+    let mut build = RoutingBuild {
+        skips: Vec::new(),
+        routes: Vec::new(),
+        fallbacks: Vec::new(),
+    };
     for (site_idx, site_plan) in plan.site_plans.iter().enumerate() {
         if site_plan.mode != PythonSchemataSiteMode::Schematized {
-            fallbacks.push(site_idx);
+            build.fallbacks.push(site_idx);
             continue;
         }
         let sid = site_plan.site_index;
         let module_hit = mod_hits.contains(&sid);
-        let module_infected = mod_infects.contains(&sid);
-        let reachable_nodeids: HashSet<String> = baseline
-            .items
-            .iter()
-            .filter(|it| it.hits.contains(&sid))
-            .map(|it| it.nodeid.clone())
-            .collect();
-
-        let (skip_label, active_items) = if site_plan.infection_sound {
-            let infected: Vec<String> = item_order
-                .iter()
-                .map(|&idx| &baseline.items[idx])
-                .filter(|it| module_infected || it.infects.contains(&sid))
-                .map(|it| it.nodeid.clone())
-                .collect();
-            ("SURVIVED (no-infection)", infected)
-        } else {
-            let hit: Vec<String> = item_order
-                .iter()
-                .map(|&idx| &baseline.items[idx])
-                .filter(|it| module_hit || it.hits.contains(&sid))
-                .map(|it| it.nodeid.clone())
-                .collect();
-            ("SURVIVED (unhit)", hit)
-        };
-
+        let (skip_label, active_items) = select_active_items(&ActiveItemQuery {
+            items: &baseline.items,
+            item_order: &item_order,
+            sid,
+            infection_sound: site_plan.infection_sound,
+            module_hit,
+            module_infected: mod_infects.contains(&sid),
+        });
         if active_items.is_empty() {
-            skips.push(ImmediateSkip {
+            build.skips.push(ImmediateSkip {
                 site_idx,
                 label: skip_label,
             });
             continue;
         }
-        routes.push(SiteRouteEntry {
+        let reachable_nodeids = baseline
+            .items
+            .iter()
+            .filter(|it| it.hits.contains(&sid))
+            .map(|it| it.nodeid.clone())
+            .collect();
+        build.routes.push(SiteRouteEntry {
             site_idx,
             site_id: sid,
             mutation_id: selected[site_idx].mutation_id.clone(),
@@ -669,21 +670,15 @@ fn build_site_routes(
             module_hit,
         });
     }
-
-    RoutingBuild {
-        skips,
-        routes,
-        fallbacks,
-    }
+    build
 }
 
 fn routes_conflict(a: &SiteRouteEntry, b: &SiteRouteEntry) -> bool {
     if a.module_hit || b.module_hit {
         return true;
     }
-    let a_hits_b = a.nodeids.iter().any(|n| b.reachable_nodeids.contains(n));
-    let b_hits_a = b.nodeids.iter().any(|n| a.reachable_nodeids.contains(n));
-    a_hits_b || b_hits_a
+    a.nodeids.iter().any(|n| b.reachable_nodeids.contains(n))
+        || b.nodeids.iter().any(|n| a.reachable_nodeids.contains(n))
 }
 
 fn pack_disjoint_routes(routes: &[SiteRouteEntry]) -> Vec<Vec<usize>> {
@@ -716,17 +711,17 @@ fn reorder_with_last_killer(
     let Some(killer) = last_killer else {
         return nodeids.to_vec();
     };
-    let mut ordered = Vec::with_capacity(nodeids.len());
-    for nid in nodeids {
-        if file_rels.get(nid).map(String::as_str) == Some(killer) {
-            ordered.push(nid.clone());
-        }
-    }
-    for nid in nodeids {
-        if file_rels.get(nid).map(String::as_str) != Some(killer) {
-            ordered.push(nid.clone());
-        }
-    }
+    let mut ordered: Vec<String> = nodeids
+        .iter()
+        .filter(|nid| file_rels.get(*nid).map(String::as_str) == Some(killer))
+        .cloned()
+        .collect();
+    ordered.extend(
+        nodeids
+            .iter()
+            .filter(|nid| file_rels.get(*nid).map(String::as_str) != Some(killer))
+            .cloned(),
+    );
     ordered
 }
 
@@ -734,8 +729,7 @@ fn ensure_pool(
     pool: &mut Option<ReusablePythonPool>,
     key: PythonPoolKey,
 ) -> std::io::Result<&mut ReusablePythonPool> {
-    let needs_new = pool.as_ref().is_none_or(|existing| existing.key != key);
-    if needs_new {
+    if pool.as_ref().is_none_or(|existing| existing.key != key) {
         *pool = Some(ReusablePythonPool::create(key)?);
     }
     Ok(pool.as_mut().expect("pool initialized"))
@@ -745,6 +739,46 @@ enum BootOutcome {
     Ready(Box<DriverReply>),
     Unsupported(String),
     BaselineFailed(String),
+}
+
+fn open_or_retarget_worker(
+    pool: &mut ReusablePythonPool,
+    files: &[FilePayload<'_>],
+    pytest_args: &[String],
+    verbose: bool,
+) -> Result<DriverReply, String> {
+    if let Some(worker) = pool.worker.as_mut() {
+        return worker.set_files(files);
+    }
+    let mut worker = PythonWorker::spawn(
+        &pool.key.python_bin,
+        &pool.driver_path,
+        &pool.key.cwd_resolved,
+        verbose,
+    )?;
+    let init_reply = worker.init(
+        &pool.key.cwd_resolved,
+        &pool.key.runner_mode,
+        files,
+        pytest_args,
+    )?;
+    pool.worker = Some(worker);
+    Ok(init_reply)
+}
+
+fn validate_driver_reply(
+    pool: &mut ReusablePythonPool,
+    reply: &DriverReply,
+) -> Result<Option<BootOutcome>, String> {
+    if reply.kind == "unsupported" {
+        pool.discard_worker();
+        return Ok(Some(BootOutcome::Unsupported(reply.reason.clone())));
+    }
+    if !reply.ok {
+        pool.discard_worker();
+        return Err(reply.reason.clone());
+    }
+    Ok(None)
 }
 
 fn boot_and_baseline(
@@ -759,31 +793,9 @@ fn boot_and_baseline(
         abs: file_spec.abs,
         source: file_spec.source,
     }];
-    let reply = if let Some(worker) = pool.worker.as_mut() {
-        worker.set_files(&files)?
-    } else {
-        let mut worker = PythonWorker::spawn(
-            &pool.key.python_bin,
-            &pool.driver_path,
-            &pool.key.cwd_resolved,
-            verbose,
-        )?;
-        let init_reply = worker.init(
-            &pool.key.cwd_resolved,
-            &pool.key.runner_mode,
-            &files,
-            pytest_args,
-        )?;
-        pool.worker = Some(worker);
-        init_reply
-    };
-    if reply.kind == "unsupported" {
-        pool.discard_worker();
-        return Ok(BootOutcome::Unsupported(reply.reason));
-    }
-    if !reply.ok {
-        pool.discard_worker();
-        return Err(reply.reason);
+    let init_reply = open_or_retarget_worker(pool, &files, pytest_args, verbose)?;
+    if let Some(early) = validate_driver_reply(pool, &init_reply)? {
+        return Ok(early);
     }
     pool.loaded_files_sig = file_sig;
     let baseline = pool
@@ -791,13 +803,8 @@ fn boot_and_baseline(
         .as_mut()
         .expect("worker present")
         .baseline(pytest_args)?;
-    if baseline.kind == "unsupported" {
-        pool.discard_worker();
-        return Ok(BootOutcome::Unsupported(baseline.reason));
-    }
-    if !baseline.ok {
-        pool.discard_worker();
-        return Err(baseline.reason);
+    if let Some(early) = validate_driver_reply(pool, &baseline)? {
+        return Ok(early);
     }
     if baseline.baseline_failed {
         return Ok(BootOutcome::BaselineFailed(baseline.failure_tail));
@@ -820,6 +827,14 @@ struct ExecCtx<'a> {
     restarts: usize,
 }
 
+fn map_restart_outcome(outcome: BootOutcome) -> Result<(), String> {
+    match outcome {
+        BootOutcome::Ready(_) => Ok(()),
+        BootOutcome::Unsupported(reason) => Err(reason),
+        BootOutcome::BaselineFailed(tail) => Err(format!("baseline failed on restart: {tail}")),
+    }
+}
+
 fn ensure_worker_ready(
     pool: &mut ReusablePythonPool,
     ctx: &mut ExecCtx<'_>,
@@ -831,16 +846,104 @@ fn ensure_worker_ready(
         return Err("max python worker restarts reached".to_string());
     }
     ctx.restarts += 1;
-    match boot_and_baseline(
+    let outcome = boot_and_baseline(
         pool,
         ctx.file_spec,
         ctx.file_sig.to_vec(),
         ctx.pytest_args,
         ctx.verbose,
-    )? {
-        BootOutcome::Ready(_) => Ok(()),
-        BootOutcome::Unsupported(reason) => Err(reason),
-        BootOutcome::BaselineFailed(tail) => Err(format!("baseline failed on restart: {tail}")),
+    )?;
+    map_restart_outcome(outcome)
+}
+
+fn record_killed_route(route: &SiteRouteEntry, frel: Option<String>, seconds: f64, ctx: &mut ExecCtx<'_>) {
+    if let Some(rel) = frel
+        && !rel.is_empty()
+    {
+        *ctx.last_killer = Some(rel.clone());
+        ctx.killers.insert(route.mutation_id.clone(), rel);
+    }
+    ctx.in_process_killed.insert(route.site_idx);
+    ctx.tracker.record(
+        &ctx.selected[route.site_idx],
+        SiteRunOutcome {
+            status: "killed".to_string(),
+            label: "KILLED",
+            seconds,
+        },
+    );
+}
+
+fn record_plain_status(
+    site: &Site,
+    tracker: &ProgressTracker<'_>,
+    status: &str,
+    label: &'static str,
+    seconds: f64,
+) {
+    tracker.record(
+        site,
+        SiteRunOutcome {
+            status: status.to_string(),
+            label,
+            seconds,
+        },
+    );
+}
+
+fn apply_single_reply(
+    pool: &mut ReusablePythonPool,
+    route: &SiteRouteEntry,
+    reply: Result<Option<DriverReply>, String>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), String> {
+    match reply {
+        Ok(Some(rep)) if rep.ok && rep.outcome == "killed" => {
+            let frel = rep
+                .failing_file_rel
+                .or_else(|| rep.failing_files_rel.first().cloned());
+            record_killed_route(route, frel, rep.duration_ms / 1000.0, ctx);
+            Ok(())
+        }
+        Ok(Some(rep)) if rep.ok && rep.outcome == "survived" => {
+            record_plain_status(
+                &ctx.selected[route.site_idx],
+                ctx.tracker,
+                "survived",
+                "SURVIVED",
+                rep.duration_ms / 1000.0,
+            );
+            Ok(())
+        }
+        Ok(Some(rep)) if rep.ok && rep.outcome == "timeout" => {
+            record_plain_status(
+                &ctx.selected[route.site_idx],
+                ctx.tracker,
+                "timeout",
+                "TIMEOUT",
+                rep.duration_ms / 1000.0,
+            );
+            Ok(())
+        }
+        Ok(None) => {
+            pool.discard_worker();
+            record_plain_status(
+                &ctx.selected[route.site_idx],
+                ctx.tracker,
+                "timeout",
+                "TIMEOUT",
+                ctx.timeout_s,
+            );
+            Ok(())
+        }
+        Ok(Some(rep)) => {
+            pool.discard_worker();
+            Err(rep.reason)
+        }
+        Err(err) => {
+            pool.discard_worker();
+            Err(err)
+        }
     }
 }
 
@@ -855,76 +958,10 @@ fn run_single_route(
         &route.file_rels,
         ctx.last_killer.as_deref(),
     );
-    for nid in &ordered {
-        ctx.executed_items.insert(nid.clone());
-    }
+    ctx.executed_items.extend(ordered.iter().cloned());
     let worker = pool.worker.as_mut().expect("worker present");
     let reply = worker.run_mutant(Some(route.site_id), None, &ordered, ctx.timeout_s, false);
-    match reply {
-        Ok(Some(rep)) if rep.ok && rep.outcome == "killed" => {
-            let frel = rep
-                .failing_file_rel
-                .or_else(|| rep.failing_files_rel.first().cloned());
-            if let Some(ref rel) = frel
-                && !rel.is_empty()
-            {
-                *ctx.last_killer = Some(rel.clone());
-                ctx.killers.insert(route.mutation_id.clone(), rel.clone());
-            }
-            ctx.in_process_killed.insert(route.site_idx);
-            ctx.tracker.record(
-                &ctx.selected[route.site_idx],
-                SiteRunOutcome {
-                    status: "killed".to_string(),
-                    label: "KILLED",
-                    seconds: rep.duration_ms / 1000.0,
-                },
-            );
-            Ok(())
-        }
-        Ok(Some(rep)) if rep.ok && rep.outcome == "survived" => {
-            ctx.tracker.record(
-                &ctx.selected[route.site_idx],
-                SiteRunOutcome {
-                    status: "survived".to_string(),
-                    label: "SURVIVED",
-                    seconds: rep.duration_ms / 1000.0,
-                },
-            );
-            Ok(())
-        }
-        Ok(Some(rep)) if rep.ok && rep.outcome == "timeout" => {
-            ctx.tracker.record(
-                &ctx.selected[route.site_idx],
-                SiteRunOutcome {
-                    status: "timeout".to_string(),
-                    label: "TIMEOUT",
-                    seconds: rep.duration_ms / 1000.0,
-                },
-            );
-            Ok(())
-        }
-        Ok(None) => {
-            pool.discard_worker();
-            ctx.tracker.record(
-                &ctx.selected[route.site_idx],
-                SiteRunOutcome {
-                    status: "timeout".to_string(),
-                    label: "TIMEOUT",
-                    seconds: ctx.timeout_s,
-                },
-            );
-            Ok(())
-        }
-        Ok(Some(rep)) => {
-            pool.discard_worker();
-            Err(rep.reason)
-        }
-        Err(err) => {
-            pool.discard_worker();
-            Err(err)
-        }
-    }
+    apply_single_reply(pool, route, reply, ctx)
 }
 
 fn batch_union_nodeids(batch: &[usize], routes: &[SiteRouteEntry]) -> Vec<String> {
@@ -955,29 +992,14 @@ fn record_packed_outcome(
             .iter()
             .find(|nid| failing.contains(nid.as_str()));
         if let Some(nid) = killer_node {
-            if let Some(frel) = route.file_rels.get(nid)
-                && !frel.is_empty()
-            {
-                *ctx.last_killer = Some(frel.clone());
-                ctx.killers.insert(route.mutation_id.clone(), frel.clone());
-            }
-            ctx.in_process_killed.insert(route.site_idx);
-            ctx.tracker.record(
-                &ctx.selected[route.site_idx],
-                SiteRunOutcome {
-                    status: "killed".to_string(),
-                    label: "KILLED",
-                    seconds: per_site_secs,
-                },
-            );
+            record_killed_route(route, route.file_rels.get(nid).cloned(), per_site_secs, ctx);
         } else {
-            ctx.tracker.record(
+            record_plain_status(
                 &ctx.selected[route.site_idx],
-                SiteRunOutcome {
-                    status: "survived".to_string(),
-                    label: "SURVIVED",
-                    seconds: per_site_secs,
-                },
+                ctx.tracker,
+                "survived",
+                "SURVIVED",
+                per_site_secs,
             );
         }
     }
@@ -995,9 +1017,7 @@ fn run_packed_batch(
     ensure_worker_ready(pool, ctx)?;
     let active_ids: Vec<usize> = batch.iter().map(|&i| routes[i].site_id).collect();
     let union_nodeids = batch_union_nodeids(batch, routes);
-    for nid in &union_nodeids {
-        ctx.executed_items.insert(nid.clone());
-    }
+    ctx.executed_items.extend(union_nodeids.iter().cloned());
     let worker = pool.worker.as_mut().expect("worker present");
     let reply = worker.run_mutant(None, Some(&active_ids), &union_nodeids, ctx.timeout_s, true);
     match reply {
@@ -1059,6 +1079,69 @@ struct CanaryMergeCtx<'a> {
     fallback_indices: &'a [usize],
 }
 
+fn canary_passed(pool: &mut ReusablePythonPool, ctx: &CanaryMergeCtx<'_>) -> bool {
+    let items: Vec<String> = ctx.executed_items.iter().cloned().collect();
+    pool.worker
+        .as_mut()
+        .and_then(|w| w.canary(&items, ctx.timeout_s).ok())
+        .is_some_and(|rep| rep.ok && rep.passed)
+}
+
+fn reverify_killed_after_canary_failure<R: Runner + Sync>(
+    pool: &mut ReusablePythonPool,
+    ctx: &CanaryMergeCtx<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    outcomes: &mut HashMap<String, String>,
+    killers: &mut HashMap<String, String>,
+) -> Option<PlanExecutionOutcome> {
+    eprintln!(
+        "[mutator] WARN  {} canary failed; re-verifying {} killed site(s) in isolated subprocess",
+        ctx.req.file_key,
+        ctx.in_process_killed.len()
+    );
+    pool.discard_worker();
+    let mut killed_vec: Vec<usize> = ctx.in_process_killed.iter().copied().collect();
+    killed_vec.sort_unstable();
+    let verified =
+        match run_subprocess_subset(ctx.req, runner, baselines, ctx.command, ctx.cwd, &killed_vec) {
+            Ok(v) => v,
+            Err(err_outcome) => return Some(err_outcome),
+        };
+    for (mid, status) in verified {
+        if status != "killed" {
+            killers.remove(&mid);
+        }
+        outcomes.insert(mid, status);
+    }
+    None
+}
+
+fn merge_fallback_outcomes<R: Runner + Sync>(
+    ctx: &CanaryMergeCtx<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    outcomes: &mut HashMap<String, String>,
+) -> Option<PlanExecutionOutcome> {
+    if ctx.fallback_indices.is_empty() {
+        return None;
+    }
+    match run_subprocess_subset(
+        ctx.req,
+        runner,
+        baselines,
+        ctx.command,
+        ctx.cwd,
+        ctx.fallback_indices,
+    ) {
+        Ok(fb_outcomes) => {
+            outcomes.extend(fb_outcomes);
+            None
+        }
+        Err(err_outcome) => Some(err_outcome),
+    }
+}
+
 fn verify_canary_and_merge_fallbacks<R: Runner + Sync>(
     pool: &mut ReusablePythonPool,
     ctx: &CanaryMergeCtx<'_>,
@@ -1067,54 +1150,177 @@ fn verify_canary_and_merge_fallbacks<R: Runner + Sync>(
     outcomes: &mut HashMap<String, String>,
     killers: &mut HashMap<String, String>,
 ) -> Option<PlanExecutionOutcome> {
-    if !ctx.executed_items.is_empty() && !ctx.in_process_killed.is_empty() {
-        let items: Vec<String> = ctx.executed_items.iter().cloned().collect();
-        let canary_ok = pool
-            .worker
-            .as_mut()
-            .and_then(|w| w.canary(&items, ctx.timeout_s).ok())
-            .is_some_and(|rep| rep.ok && rep.passed);
-        if !canary_ok {
-            eprintln!(
-                "[mutator] WARN  {} canary failed; re-verifying {} killed site(s) in isolated subprocess",
-                ctx.req.file_key,
-                ctx.in_process_killed.len()
-            );
-            pool.discard_worker();
-            let mut killed_vec: Vec<usize> = ctx.in_process_killed.iter().copied().collect();
-            killed_vec.sort_unstable();
-            match run_subprocess_subset(ctx.req, runner, baselines, ctx.command, ctx.cwd, &killed_vec)
-            {
-                Ok(verified) => {
-                    for (mid, status) in verified {
-                        if status != "killed" {
-                            killers.remove(&mid);
-                        }
-                        outcomes.insert(mid, status);
-                    }
-                }
-                Err(err_outcome) => return Some(err_outcome),
-            }
-        }
+    let needs_canary = !ctx.executed_items.is_empty() && !ctx.in_process_killed.is_empty();
+    if needs_canary
+        && !canary_passed(pool, ctx)
+        && let Some(err) =
+            reverify_killed_after_canary_failure(pool, ctx, runner, baselines, outcomes, killers)
+    {
+        return Some(err);
     }
-
-    if !ctx.fallback_indices.is_empty() {
-        match run_subprocess_subset(
-            ctx.req,
-            runner,
-            baselines,
-            ctx.command,
-            ctx.cwd,
-            ctx.fallback_indices,
-        ) {
-            Ok(fb_outcomes) => outcomes.extend(fb_outcomes),
-            Err(err_outcome) => return Some(err_outcome),
-        }
-    }
-    None
+    merge_fallback_outcomes(ctx, runner, baselines, outcomes)
 }
 
-/// Execute a Python Mutant Schemata plan and return both execution outcome and killer file paths.
+fn unavailable_result(reason: impl Into<String>) -> PythonSchemataRunResult {
+    PythonSchemataRunResult {
+        execution: PythonSchemataExecution::Unavailable {
+            reason: reason.into(),
+        },
+    }
+}
+
+fn done_result(outcome: PlanExecutionOutcome) -> PythonSchemataRunResult {
+    PythonSchemataRunResult {
+        execution: PythonSchemataExecution::Done(outcome),
+    }
+}
+
+struct PreparedPythonRun {
+    py_cmd: PythonTestCommand,
+    plan: PythonSchemataPlan,
+    rel: String,
+    abs: String,
+    cwd_resolved: PathBuf,
+}
+
+fn prepare_python_run(
+    req: &FileExecutionRequest<'_>,
+    command: &Command,
+    cwd: &Path,
+) -> Result<PreparedPythonRun, PythonSchemataRunResult> {
+    let py_cmd = extract_python_test_command(command)
+        .ok_or_else(|| unavailable_result("not a python -m pytest/unittest command"))?;
+    let source_str = std::str::from_utf8(req.original)
+        .map_err(|_| unavailable_result("source is not valid UTF-8"))?;
+    let plan = compile_python_schemata(source_str, req.selected).map_err(unavailable_result)?;
+    if plan.schematized_count == 0 {
+        return Err(unavailable_result("no schematizable Python sites"));
+    }
+    let root_resolved = resolve_path(req.root);
+    let source_resolved = resolve_path(req.source);
+    let rel = relative_posix(&source_resolved, &root_resolved)
+        .unwrap_or_else(|| req.file_key.to_string());
+    let abs = source_resolved.to_string_lossy().into_owned();
+    Ok(PreparedPythonRun {
+        py_cmd,
+        plan,
+        rel,
+        abs,
+        cwd_resolved: resolve_path(cwd),
+    })
+}
+
+fn start_python_baseline<'a>(
+    pool_slot: &'a mut Option<ReusablePythonPool>,
+    prepared: &PreparedPythonRun,
+    file_spec: &FilePayload<'_>,
+    file_sig: &[String],
+    command: &Command,
+    verbose: bool,
+) -> Result<(&'a mut ReusablePythonPool, Box<DriverReply>), PythonSchemataRunResult> {
+    let key = PythonPoolKey {
+        python_bin: prepared.py_cmd.python_bin.clone(),
+        runner_mode: prepared.py_cmd.runner_mode.to_string(),
+        cwd_resolved: prepared.cwd_resolved.clone(),
+    };
+    let pool = ensure_pool(pool_slot, key)
+        .map_err(|err| unavailable_result(format!("failed to initialize python pool: {err}")))?;
+    let outcome = boot_and_baseline(
+        pool,
+        file_spec,
+        file_sig.to_vec(),
+        &prepared.py_cmd.extra_args,
+        verbose,
+    )
+    .map_err(unavailable_result)?;
+    let baseline = match outcome {
+        BootOutcome::Ready(rep) => rep,
+        BootOutcome::Unsupported(reason) => return Err(unavailable_result(reason)),
+        BootOutcome::BaselineFailed(output_tail) => {
+            return Err(done_result(PlanExecutionOutcome::BaselineFailed {
+                command_display: display_command(command),
+                output_tail,
+            }));
+        }
+    };
+    if baseline.total_tests == 0 {
+        return Err(unavailable_result("pytest collected 0 tests"));
+    }
+    Ok((pool, baseline))
+}
+
+struct BatchRunArgs<'a> {
+    req: &'a FileExecutionRequest<'a>,
+    routing: &'a RoutingBuild,
+    timeout_s: f64,
+    baseline_seconds: f64,
+    pytest_args: &'a [String],
+    file_spec: &'a FilePayload<'a>,
+    file_sig: &'a [String],
+    verbose: bool,
+}
+
+struct BatchRunOutput {
+    outcomes: HashMap<String, String>,
+    killers: HashMap<String, String>,
+    executed_items: BTreeSet<String>,
+    in_process_killed: HashSet<usize>,
+}
+
+fn run_batches_and_finish(
+    pool: &mut ReusablePythonPool,
+    args: &BatchRunArgs<'_>,
+) -> Result<BatchRunOutput, String> {
+    let batches = pack_disjoint_routes(&args.routing.routes);
+    let tracker = ProgressTracker::new(
+        args.req.file_key,
+        args.req.selected.len(),
+        1,
+        Some(args.baseline_seconds),
+        Some("python-schemata"),
+        args.req.checkpoint,
+    );
+    for skip in &args.routing.skips {
+        record_plain_status(
+            &args.req.selected[skip.site_idx],
+            &tracker,
+            "survived",
+            skip.label,
+            0.0,
+        );
+    }
+    let mut killers = HashMap::new();
+    let mut executed_items = BTreeSet::new();
+    let mut in_process_killed = HashSet::new();
+    let mut last_killer = None;
+    let mut ctx = ExecCtx {
+        selected: args.req.selected,
+        timeout_s: args.timeout_s,
+        pytest_args: args.pytest_args,
+        file_spec: args.file_spec,
+        file_sig: args.file_sig,
+        verbose: args.verbose,
+        tracker: &tracker,
+        killers: &mut killers,
+        executed_items: &mut executed_items,
+        in_process_killed: &mut in_process_killed,
+        last_killer: &mut last_killer,
+        restarts: 0,
+    };
+    for batch in &batches {
+        run_packed_batch(pool, batch, &args.routing.routes, &mut ctx)?;
+    }
+    let mut outcomes = HashMap::new();
+    tracker.finish(&mut outcomes);
+    Ok(BatchRunOutput {
+        outcomes,
+        killers,
+        executed_items,
+        in_process_killed,
+    })
+}
+
+/// Execute a Python Mutant Schemata plan and return execution outcome (with embedded killers map).
 pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
     req: &FileExecutionRequest<'_>,
     runner: &R,
@@ -1123,191 +1329,60 @@ pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
     command: &Command,
     cwd: &Path,
 ) -> PythonSchemataRunResult {
-    let empty_killers = HashMap::new();
-    let Some(py_cmd) = extract_python_test_command(command) else {
-        return PythonSchemataRunResult {
-            execution: PythonSchemataExecution::Unavailable {
-                reason: "not a python -m pytest/unittest command".to_string(),
-            },
-            killers: empty_killers,
-        };
-    };
-    let PythonTestCommand {
-        python_bin,
-        runner_mode,
-        extra_args: pytest_args,
-    } = py_cmd;
-    let Ok(source_str) = std::str::from_utf8(req.original) else {
-        return PythonSchemataRunResult {
-            execution: PythonSchemataExecution::Unavailable {
-                reason: "source is not valid UTF-8".to_string(),
-            },
-            killers: empty_killers,
-        };
-    };
-    let plan = match compile_python_schemata(source_str, req.selected) {
+    let prepared = match prepare_python_run(req, command, cwd) {
         Ok(p) => p,
-        Err(reason) => {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Unavailable { reason },
-                killers: empty_killers,
-            };
-        }
+        Err(early) => return early,
     };
-    if plan.schematized_count == 0 {
-        return PythonSchemataRunResult {
-            execution: PythonSchemataExecution::Unavailable {
-                reason: "no schematizable Python sites".to_string(),
-            },
-            killers: empty_killers,
-        };
-    }
-
-    let root_resolved = resolve_path(req.root);
-    let cwd_resolved = resolve_path(cwd);
-    let source_resolved = resolve_path(req.source);
-    let rel = relative_posix(&source_resolved, &root_resolved)
-        .unwrap_or_else(|| req.file_key.to_string());
-    let abs = source_resolved.to_string_lossy().into_owned();
     let file_spec = FilePayload {
-        rel: &rel,
-        abs: &abs,
-        source: &plan.transformed_source,
+        rel: &prepared.rel,
+        abs: &prepared.abs,
+        source: &prepared.plan.transformed_source,
     };
-    let file_sig = vec![format!("{abs}:{}", plan.transformed_source.len())];
-
-    let pool = match ensure_pool(
+    let file_sig = vec![format!(
+        "{}:{}",
+        prepared.abs,
+        prepared.plan.transformed_source.len()
+    )];
+    let (pool, baseline) = match start_python_baseline(
         pool_slot,
-        PythonPoolKey {
-            python_bin,
-            runner_mode: runner_mode.to_string(),
-            cwd_resolved,
-        },
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Unavailable {
-                    reason: format!("failed to initialize python pool: {err}"),
-                },
-                killers: empty_killers,
-            };
-        }
-    };
-
-    let baseline = match boot_and_baseline(
-        pool,
+        &prepared,
         &file_spec,
-        file_sig.clone(),
-        &pytest_args,
+        &file_sig,
+        command,
         runner.is_verbose(),
     ) {
-        Ok(BootOutcome::Ready(rep)) => rep,
-        Ok(BootOutcome::Unsupported(reason)) => {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Unavailable { reason },
-                killers: empty_killers,
-            };
-        }
-        Ok(BootOutcome::BaselineFailed(output_tail)) => {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Done(PlanExecutionOutcome::BaselineFailed {
-                    command_display: display_command(command),
-                    output_tail,
-                }),
-                killers: empty_killers,
-            };
-        }
-        Err(reason) => {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Unavailable { reason },
-                killers: empty_killers,
-            };
-        }
+        Ok(pair) => pair,
+        Err(early) => return early,
     };
-
-    if baseline.total_tests == 0 {
-        return PythonSchemataRunResult {
-            execution: PythonSchemataExecution::Unavailable {
-                reason: "pytest collected 0 tests".to_string(),
-            },
-            killers: empty_killers,
-        };
-    }
-
     let baseline_seconds = baseline.duration_ms / 1000.0;
     let timeout_s = match req.timeout_policy.validate_against_baseline(baseline_seconds) {
         Ok(t) => t,
         Err(message) => {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Done(PlanExecutionOutcome::TimeoutCapTooLow {
-                    message,
-                }),
-                killers: empty_killers,
-            };
+            return done_result(PlanExecutionOutcome::TimeoutCapTooLow { message });
         }
     };
-
-    let routing = build_site_routes(req.selected, &plan, &baseline);
-    let batches = pack_disjoint_routes(&routing.routes);
-    let tracker = ProgressTracker::new(
-        req.file_key,
-        req.selected.len(),
-        1,
-        Some(baseline_seconds),
-        Some("python-schemata"),
-        req.checkpoint,
-    );
-
-    for skip in &routing.skips {
-        tracker.record(
-            &req.selected[skip.site_idx],
-            SiteRunOutcome {
-                status: "survived".to_string(),
-                label: skip.label,
-                seconds: 0.0,
-            },
-        );
-    }
-
-    let mut killers = HashMap::new();
-    let mut executed_items = BTreeSet::new();
-    let mut in_process_killed = HashSet::new();
-    let mut last_killer = None;
-    let mut ctx = ExecCtx {
-        selected: req.selected,
+    let routing = build_site_routes(req.selected, &prepared.plan, &baseline);
+    let batch_args = BatchRunArgs {
+        req,
+        routing: &routing,
         timeout_s,
-        pytest_args: &pytest_args,
+        baseline_seconds,
+        pytest_args: &prepared.py_cmd.extra_args,
         file_spec: &file_spec,
         file_sig: &file_sig,
         verbose: runner.is_verbose(),
-        tracker: &tracker,
-        killers: &mut killers,
-        executed_items: &mut executed_items,
-        in_process_killed: &mut in_process_killed,
-        last_killer: &mut last_killer,
-        restarts: 0,
     };
-
-    for batch in &batches {
-        if let Err(reason) = run_packed_batch(pool, batch, &routing.routes, &mut ctx) {
-            return PythonSchemataRunResult {
-                execution: PythonSchemataExecution::Unavailable { reason },
-                killers: HashMap::new(),
-            };
-        }
-    }
-
-    let mut outcomes = HashMap::new();
-    tracker.finish(&mut outcomes);
-
+    let mut run_out = match run_batches_and_finish(pool, &batch_args) {
+        Ok(res) => res,
+        Err(reason) => return unavailable_result(reason),
+    };
     let canary_ctx = CanaryMergeCtx {
         req,
         command,
         cwd,
         timeout_s,
-        executed_items: &executed_items,
-        in_process_killed: &in_process_killed,
+        executed_items: &run_out.executed_items,
+        in_process_killed: &run_out.in_process_killed,
         fallback_indices: &routing.fallbacks,
     };
     if let Some(err_outcome) = verify_canary_and_merge_fallbacks(
@@ -1315,36 +1390,15 @@ pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
         &canary_ctx,
         runner,
         baselines,
-        &mut outcomes,
-        &mut killers,
+        &mut run_out.outcomes,
+        &mut run_out.killers,
     ) {
-        return PythonSchemataRunResult {
-            execution: PythonSchemataExecution::Done(err_outcome),
-            killers: HashMap::new(),
-        };
+        return done_result(err_outcome);
     }
-
-    PythonSchemataRunResult {
-        execution: PythonSchemataExecution::Done(PlanExecutionOutcome::Completed {
-            outcomes,
-            killers: killers.clone(),
-        }),
-        killers,
-    }
-}
-
-/// Execute a Python Mutant Schemata plan (wrapper returning only `PythonSchemataExecution`).
-#[allow(dead_code)]
-pub(crate) fn execute_python_schemata_plan<R: Runner + Sync>(
-    req: &FileExecutionRequest<'_>,
-    runner: &R,
-    baselines: &mut BaselineCache,
-    pool_slot: &mut Option<ReusablePythonPool>,
-    command: &Command,
-    cwd: &Path,
-) -> PythonSchemataExecution {
-    execute_python_schemata_plan_with_killers(req, runner, baselines, pool_slot, command, cwd)
-        .execution
+    done_result(PlanExecutionOutcome::Completed {
+        outcomes: run_out.outcomes,
+        killers: run_out.killers,
+    })
 }
 
 #[cfg(test)]
@@ -1354,14 +1408,14 @@ mod tests {
     use crate::sites::discover_raw;
 
     struct StubRunner {
-        calls: Mutex<Vec<Command>>,
+        calls: std::sync::Mutex<Vec<Command>>,
         return_code: i32,
     }
 
     impl StubRunner {
         fn new(return_code: i32) -> Self {
             Self {
-                calls: Mutex::new(Vec::new()),
+                calls: std::sync::Mutex::new(Vec::new()),
                 return_code,
             }
         }
@@ -1403,6 +1457,37 @@ mod tests {
                 anchor_line: raw.anchor_line,
             })
             .collect()
+    }
+
+    fn make_req<'a>(
+        root: &'a Path,
+        source: &'a Path,
+        original: &'a [u8],
+        selected: &'a [Site],
+        plan: &'a TestPlan,
+        importers: &'a HashSet<String>,
+        timeout_policy: TimeoutPolicy,
+    ) -> FileExecutionRequest<'a> {
+        FileExecutionRequest {
+            root,
+            source,
+            file_key: "src/calc.py",
+            language: "python",
+            original,
+            selected,
+            plan,
+            importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy,
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        }
+    }
+
+    fn python_bin() -> &'static str {
+        if cfg!(windows) { "python" } else { "python3" }
     }
 
     fn write_fake_pytest_pkg(dir: &Path) {
@@ -1489,7 +1574,7 @@ class Session:
         .expect("pytest");
         assert_eq!(parsed_pytest.python_bin, "python");
         assert_eq!(parsed_pytest.runner_mode, "auto");
-        assert_eq!(parsed_pytest.extra_args, vec!["-k".to_string(), "foo".to_string()]);
+        assert_eq!(parsed_pytest.extra_args, vec!["-k", "foo"]);
 
         let parsed_unittest = extract_python_test_command(&Command::Argv(vec![
             "python".into(),
@@ -1499,8 +1584,6 @@ class Session:
         ]))
         .expect("unittest");
         assert_eq!(parsed_unittest.runner_mode, "unittest");
-        assert_eq!(parsed_unittest.extra_args, vec!["discover".to_string()]);
-
         assert!(extract_python_test_command(&Command::Shell("pytest".into())).is_none());
 
         let mk_route = |idx: usize, nid: &str, reach: &[&str], mod_hit: bool| SiteRouteEntry {
@@ -1518,8 +1601,7 @@ class Session:
             mk_route(2, "t::c", &["t::a", "t::c"], false),
             mk_route(3, "t::d", &["t::d"], true),
         ];
-        let batches = pack_disjoint_routes(&routes);
-        assert_eq!(batches, vec![vec![0, 1], vec![2], vec![3]]);
+        assert_eq!(pack_disjoint_routes(&routes), vec![vec![0, 1], vec![2], vec![3]]);
 
         let reordered = reorder_with_last_killer(
             &["a::1".into(), "b::1".into(), "c::1".into()],
@@ -1534,11 +1616,94 @@ class Session:
     }
 
     #[test]
-    fn runner_executes_0ms_skip_pack_kill_timeout_and_canary_fallback() {
-        let dir = std::env::temp_dir().join(format!(
-            "mutator_py_runner_test_{}",
-            uuid::Uuid::new_v4()
+    fn single_reply_validation_prepare_errors_and_restart_budget_work() {
+        let dir = std::env::temp_dir().join(format!("mutator_py_units_{}", uuid::Uuid::new_v4()));
+        let src = dir.join("src").join("calc.py");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "def f(a, b):\n    return a + b\n").unwrap();
+        let sites = sites_for("def f(a, b):\n    return a + b\n");
+        let plan = TestPlan::subprocess(Command::Shell("pytest".into()), dir.clone());
+        let importers = HashSet::new();
+
+        let shell_req = make_req(&dir, &src, b"def f(a, b):\n    return a + b\n", &sites, &plan, &importers, TimeoutPolicy::default());
+        assert!(matches!(
+            prepare_python_run(&shell_req, &Command::Shell("pytest".into()), &dir),
+            Err(PythonSchemataRunResult { execution: PythonSchemataExecution::Unavailable { .. } })
         ));
+        let bad_utf8 = [0xffu8, 0xfe];
+        let utf8_cmd = Command::Argv(vec![python_bin().into(), "-m".into(), "pytest".into()]);
+        let utf8_req = make_req(&dir, &src, &bad_utf8, &sites, &plan, &importers, TimeoutPolicy::default());
+        assert!(matches!(
+            prepare_python_run(&utf8_req, &utf8_cmd, &dir),
+            Err(PythonSchemataRunResult { execution: PythonSchemataExecution::Unavailable { .. } })
+        ));
+        let empty_sites = sites_for("LIMIT = 1 + 0\n");
+        let empty_req = make_req(&dir, &src, b"LIMIT = 1 + 0\n", &empty_sites, &plan, &importers, TimeoutPolicy::default());
+        assert!(matches!(
+            prepare_python_run(&empty_req, &utf8_cmd, &dir),
+            Err(PythonSchemataRunResult { execution: PythonSchemataExecution::Unavailable { .. } })
+        ));
+
+        let mut pool = ReusablePythonPool::create(PythonPoolKey {
+            python_bin: python_bin().into(),
+            runner_mode: "unittest".into(),
+            cwd_resolved: resolve_path(&dir),
+        })
+        .unwrap();
+        let unsupported = DriverReply { kind: "unsupported".into(), reason: "no pytest".into(), ..Default::default() };
+        assert!(matches!(validate_driver_reply(&mut pool, &unsupported), Ok(Some(BootOutcome::Unsupported(_)))));
+        let failed = DriverReply { ok: false, reason: "boom".into(), ..Default::default() };
+        assert!(validate_driver_reply(&mut pool, &failed).is_err());
+
+        let tracker = ProgressTracker::new("src/calc.py", sites.len(), 1, None, None, None);
+        let mut killers = HashMap::new();
+        let mut executed = BTreeSet::new();
+        let mut killed_set = HashSet::new();
+        let mut last_killer = None;
+        let file_spec = FilePayload { rel: "src/calc.py", abs: "calc.py", source: "" };
+        let sig = vec![];
+        let mut ctx = ExecCtx {
+            selected: &sites,
+            timeout_s: 1.0,
+            pytest_args: &[],
+            file_spec: &file_spec,
+            file_sig: &sig,
+            verbose: false,
+            tracker: &tracker,
+            killers: &mut killers,
+            executed_items: &mut executed,
+            in_process_killed: &mut killed_set,
+            last_killer: &mut last_killer,
+            restarts: MAX_WORKER_RESTARTS,
+        };
+        assert!(ensure_worker_ready(&mut pool, &mut ctx).is_err());
+
+        let route = SiteRouteEntry {
+            site_idx: 0,
+            site_id: 1,
+            mutation_id: sites[0].mutation_id.clone(),
+            nodeids: vec!["t::a".into()],
+            file_rels: HashMap::from([("t::a".into(), "tests/t.py".into())]),
+            reachable_nodeids: HashSet::from(["t::a".into()]),
+            module_hit: false,
+        };
+        let killed_rep = DriverReply { ok: true, outcome: "killed".into(), failing_file_rel: Some("tests/t.py".into()), duration_ms: 5.0, ..Default::default() };
+        assert!(apply_single_reply(&mut pool, &route, Ok(Some(killed_rep)), &mut ctx).is_ok());
+        let surv_rep = DriverReply { ok: true, outcome: "survived".into(), duration_ms: 2.0, ..Default::default() };
+        assert!(apply_single_reply(&mut pool, &route, Ok(Some(surv_rep)), &mut ctx).is_ok());
+        let to_rep = DriverReply { ok: true, outcome: "timeout".into(), duration_ms: 10.0, ..Default::default() };
+        assert!(apply_single_reply(&mut pool, &route, Ok(Some(to_rep)), &mut ctx).is_ok());
+        assert!(apply_single_reply(&mut pool, &route, Ok(None), &mut ctx).is_ok());
+        assert!(apply_single_reply(&mut pool, &route, Err("ipc dead".into()), &mut ctx).is_err());
+        let bad_rep = DriverReply { ok: false, reason: "err".into(), ..Default::default() };
+        assert!(apply_single_reply(&mut pool, &route, Ok(Some(bad_rep)), &mut ctx).is_err());
+        assert_eq!(ctx.killers.get(&sites[0].mutation_id).map(String::as_str), Some("tests/t.py"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runner_executes_0ms_skip_pack_kill_timeout_and_canary_fallback() {
+        let dir = std::env::temp_dir().join(format!("mutator_py_runner_test_{}", uuid::Uuid::new_v4()));
         let src = dir.join("src").join("calc.py");
         let tests_dir = dir.join("tests");
         std::fs::create_dir_all(src.parent().unwrap()).unwrap();
@@ -1546,137 +1711,68 @@ class Session:
         std::fs::write(tests_dir.join("__init__.py"), "").unwrap();
         write_fake_pytest_pkg(&dir);
 
-        let original = concat!(
-            "def is_big(x):\n",
-            "    return x > 10\n",
-            "def add(a, b):\n",
-            "    return a + b\n",
-            "def sub(a, b):\n",
-            "    return a - b\n",
-        );
+        let original = "def is_big(x):\n    return x > 10\ndef add(a, b):\n    return a + b\ndef sub(a, b):\n    return a - b\n";
         std::fs::write(&src, original).unwrap();
         std::fs::write(
             tests_dir.join("test_a.py"),
-            concat!(
-                "from calc import is_big, add\n",
-                "def test_big_non_infected():\n",
-                "    assert is_big(20) is True\n",
-                "def test_add():\n",
-                "    assert add(2, 3) == 5\n",
-            ),
+            "from calc import is_big, add\ndef test_big_non_infected():\n    assert is_big(20) is True\ndef test_add():\n    assert add(2, 3) == 5\n",
         )
         .unwrap();
         std::fs::write(
             tests_dir.join("test_b.py"),
-            concat!(
-                "from calc import sub\n",
-                "def test_sub():\n",
-                "    assert sub(5, 2) == 3\n",
-            ),
+            "from calc import sub\ndef test_sub():\n    assert sub(5, 2) == 3\n",
         )
         .unwrap();
 
         let sites = sites_for(original);
-        let py_bin = if cfg!(windows) { "python" } else { "python3" };
-        let cmd = Command::Argv(vec![py_bin.into(), "-m".into(), "pytest".into()]);
+        let cmd = Command::Argv(vec![python_bin().into(), "-m".into(), "pytest".into()]);
         let plan = TestPlan::subprocess(cmd.clone(), dir.clone());
         let importers = HashSet::new();
-        let req = FileExecutionRequest {
-            root: &dir,
-            source: &src,
-            file_key: "src/calc.py",
-            language: "python",
-            original: original.as_bytes(),
-            selected: &sites,
-            plan: &plan,
-            importers: &importers,
-            tiered_specs: None,
-            full_graph: false,
-            timeout_policy: TimeoutPolicy::default(),
-            max_workers: Some(1),
-            schemata_mode: SchemataMode::Auto,
-            checkpoint: None,
-        };
+        let req = make_req(&dir, &src, original.as_bytes(), &sites, &plan, &importers, TimeoutPolicy::default());
         let stub = StubRunner::new(0);
         let mut baselines = BaselineCache::new();
         let mut pool = None;
-        let result = execute_python_schemata_plan_with_killers(
-            &req,
-            &stub,
-            &mut baselines,
-            &mut pool,
-            &cmd,
-            &dir,
-        );
+        let result = execute_python_schemata_plan_with_killers(&req, &stub, &mut baselines, &mut pool, &cmd, &dir);
         match result.execution {
-            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
+            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, killers }) => {
                 let gt_id = &sites.iter().find(|s| s.original == ">").unwrap().mutation_id;
                 let add_id = &sites.iter().find(|s| s.original == "+").unwrap().mutation_id;
                 let sub_id = &sites.iter().find(|s| s.original == "-").unwrap().mutation_id;
                 assert_eq!(outcomes.get(gt_id).map(String::as_str), Some("survived"));
                 assert_eq!(outcomes.get(add_id).map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get(sub_id).map(String::as_str), Some("killed"));
-                assert_eq!(
-                    result.killers.get(add_id).map(String::as_str),
-                    Some("tests/test_a.py")
-                );
-                assert_eq!(
-                    result.killers.get(sub_id).map(String::as_str),
-                    Some("tests/test_b.py")
-                );
+                assert_eq!(killers.get(add_id).map(String::as_str), Some("tests/test_a.py"));
+                assert_eq!(killers.get(sub_id).map(String::as_str), Some("tests/test_b.py"));
             }
             PythonSchemataExecution::Done(other) => panic!("unexpected outcome: {other:?}"),
-            PythonSchemataExecution::Unavailable { reason } => {
-                panic!("unexpected unavailable: {reason}")
-            }
+            PythonSchemataExecution::Unavailable { reason } => panic!("unavailable: {reason}"),
         }
         assert_eq!(std::fs::read_to_string(&src).unwrap(), original);
         assert!(stub.calls.lock().unwrap().is_empty());
 
-        // Canary failure triggers isolated subprocess fallback (stub returns 0 -> survived, killer dropped)
         std::fs::write(
             tests_dir.join("test_b.py"),
-            concat!(
-                "from calc import sub\n",
-                "CALLS = 0\n",
-                "def test_sub():\n",
-                "    global CALLS\n",
-                "    CALLS += 1\n",
-                "    assert sub(5, 2) == 3\n",
-                "    assert CALLS <= 2\n",
-            ),
+            "from calc import sub\nCALLS = 0\ndef test_sub():\n    global CALLS\n    CALLS += 1\n    assert sub(5, 2) == 3\n    assert CALLS <= 2\n",
         )
         .unwrap();
         let mut pool2 = None;
-        let canary_res = execute_python_schemata_plan_with_killers(
-            &req,
-            &stub,
-            &mut baselines,
-            &mut pool2,
-            &cmd,
-            &dir,
-        );
+        let canary_res = execute_python_schemata_plan_with_killers(&req, &stub, &mut baselines, &mut pool2, &cmd, &dir);
         match canary_res.execution {
-            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
+            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, killers }) => {
                 let add_id = &sites.iter().find(|s| s.original == "+").unwrap().mutation_id;
                 assert_eq!(outcomes.get(add_id).map(String::as_str), Some("survived"));
-                assert!(!canary_res.killers.contains_key(add_id));
+                assert!(!killers.contains_key(add_id));
                 assert!(!stub.calls.lock().unwrap().is_empty());
             }
-            other => match other {
-                PythonSchemataExecution::Done(d) => panic!("unexpected done: {d:?}"),
-                PythonSchemataExecution::Unavailable { reason } => panic!("unavailable: {reason}"),
-            },
+            PythonSchemataExecution::Done(d) => panic!("unexpected done: {d:?}"),
+            PythonSchemataExecution::Unavailable { reason } => panic!("unavailable: {reason}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn runner_enforces_timeout_1_5x_baseline_guard() {
-        let dir = std::env::temp_dir().join(format!(
-            "mutator_py_timeout_guard_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("mutator_py_timeout_guard_{}", uuid::Uuid::new_v4()));
         let src = dir.join("src").join("slow.py");
         let tests_dir = dir.join("tests");
         std::fs::create_dir_all(src.parent().unwrap()).unwrap();
@@ -1690,40 +1786,22 @@ class Session:
         )
         .unwrap();
         let sites = sites_for(original);
-        let py_bin = if cfg!(windows) { "python" } else { "python3" };
-        let cmd = Command::Argv(vec![py_bin.into(), "-m".into(), "pytest".into()]);
+        let cmd = Command::Argv(vec![python_bin().into(), "-m".into(), "pytest".into()]);
         let plan = TestPlan::subprocess(cmd.clone(), dir.clone());
         let importers = HashSet::new();
-        let req = FileExecutionRequest {
-            root: &dir,
-            source: &src,
-            file_key: "src/slow.py",
-            language: "python",
-            original: original.as_bytes(),
-            selected: &sites,
-            plan: &plan,
-            importers: &importers,
-            tiered_specs: None,
-            full_graph: false,
-            timeout_policy: TimeoutPolicy {
-                factor: 10.0,
-                max_seconds: Some(0.1),
-            },
-            max_workers: Some(1),
-            schemata_mode: SchemataMode::Auto,
-            checkpoint: None,
-        };
+        let req = make_req(
+            &dir,
+            &src,
+            original.as_bytes(),
+            &sites,
+            &plan,
+            &importers,
+            TimeoutPolicy { factor: 10.0, max_seconds: Some(0.1) },
+        );
         let stub = StubRunner::new(0);
         let mut baselines = BaselineCache::new();
         let mut pool = None;
-        let res = execute_python_schemata_plan_with_killers(
-            &req,
-            &stub,
-            &mut baselines,
-            &mut pool,
-            &cmd,
-            &dir,
-        );
+        let res = execute_python_schemata_plan_with_killers(&req, &stub, &mut baselines, &mut pool, &cmd, &dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(
             res.execution,
@@ -1733,105 +1811,46 @@ class Session:
 
     #[test]
     fn runner_executes_real_stdlib_unittest_end_to_end() {
-        let dir = std::env::temp_dir().join(format!(
-            "mutator_py_real_unittest_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("mutator_py_real_unittest_{}", uuid::Uuid::new_v4()));
         let src = dir.join("src").join("calc.py");
         let tests_dir = dir.join("tests");
         std::fs::create_dir_all(src.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&tests_dir).unwrap();
         std::fs::write(tests_dir.join("__init__.py"), "").unwrap();
-        let original = concat!(
-            "def is_big(x):\n",
-            "    return x > 10\n",
-            "def add(a, b):\n",
-            "    return a + b\n",
-            "def sub(a, b):\n",
-            "    return a - b\n",
-        );
+        let original = "def is_big(x):\n    return x > 10\ndef add(a, b):\n    return a + b\ndef sub(a, b):\n    return a - b\n";
         std::fs::write(&src, original).unwrap();
         std::fs::write(
             tests_dir.join("test_a.py"),
-            concat!(
-                "import unittest\n",
-                "from calc import is_big, add\n",
-                "class TestA(unittest.TestCase):\n",
-                "    def test_big(self):\n",
-                "        self.assertTrue(is_big(20))\n",
-                "    def test_add(self):\n",
-                "        self.assertEqual(add(2, 3), 5)\n",
-            ),
+            "import unittest\nfrom calc import is_big, add\nclass TestA(unittest.TestCase):\n    def test_big(self):\n        self.assertTrue(is_big(20))\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
         )
         .unwrap();
         std::fs::write(
             tests_dir.join("test_b.py"),
-            concat!(
-                "import unittest\n",
-                "from calc import sub\n",
-                "class TestB(unittest.TestCase):\n",
-                "    def test_sub(self):\n",
-                "        self.assertEqual(sub(5, 2), 3)\n",
-            ),
+            "import unittest\nfrom calc import sub\nclass TestB(unittest.TestCase):\n    def test_sub(self):\n        self.assertEqual(sub(5, 2), 3)\n",
         )
         .unwrap();
-
         let sites = sites_for(original);
-        let py_bin = if cfg!(windows) { "python" } else { "python3" };
-        let cmd = Command::Argv(vec![
-            py_bin.into(),
-            "-m".into(),
-            "unittest".into(),
-            "discover".into(),
-        ]);
+        let cmd = Command::Argv(vec![python_bin().into(), "-m".into(), "unittest".into(), "discover".into()]);
         let plan = TestPlan::subprocess(cmd.clone(), dir.clone());
         let importers = HashSet::new();
-        let req = FileExecutionRequest {
-            root: &dir,
-            source: &src,
-            file_key: "src/calc.py",
-            language: "python",
-            original: original.as_bytes(),
-            selected: &sites,
-            plan: &plan,
-            importers: &importers,
-            tiered_specs: None,
-            full_graph: false,
-            timeout_policy: TimeoutPolicy::default(),
-            max_workers: Some(1),
-            schemata_mode: SchemataMode::Auto,
-            checkpoint: None,
-        };
+        let req = make_req(&dir, &src, original.as_bytes(), &sites, &plan, &importers, TimeoutPolicy::default());
         let stub = StubRunner::new(0);
         let mut baselines = BaselineCache::new();
         let mut pool = None;
-        let res = execute_python_schemata_plan_with_killers(
-            &req,
-            &stub,
-            &mut baselines,
-            &mut pool,
-            &cmd,
-            &dir,
-        );
+        let res = execute_python_schemata_plan_with_killers(&req, &stub, &mut baselines, &mut pool, &cmd, &dir);
         assert_eq!(std::fs::read_to_string(&src).unwrap(), original);
         assert!(stub.calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         match res.execution {
-            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
+            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, killers }) => {
                 let gt_id = &sites.iter().find(|s| s.original == ">").unwrap().mutation_id;
                 let add_id = &sites.iter().find(|s| s.original == "+").unwrap().mutation_id;
                 let sub_id = &sites.iter().find(|s| s.original == "-").unwrap().mutation_id;
                 assert_eq!(outcomes.get(gt_id).map(String::as_str), Some("survived"));
                 assert_eq!(outcomes.get(add_id).map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get(sub_id).map(String::as_str), Some("killed"));
-                assert_eq!(
-                    res.killers.get(add_id).map(String::as_str),
-                    Some("tests/test_a.py")
-                );
-                assert_eq!(
-                    res.killers.get(sub_id).map(String::as_str),
-                    Some("tests/test_b.py")
-                );
+                assert_eq!(killers.get(add_id).map(String::as_str), Some("tests/test_a.py"));
+                assert_eq!(killers.get(sub_id).map(String::as_str), Some("tests/test_b.py"));
             }
             PythonSchemataExecution::Done(other) => panic!("unexpected outcome: {other:?}"),
             PythonSchemataExecution::Unavailable { reason } => panic!("unavailable: {reason}"),

@@ -880,13 +880,42 @@ pub trait CliProvider: DiscoverProvider + EngineProvider {
     fn covered_lines(&self, root: &Path, path: &Path, language: &str) -> Option<HashSet<usize>>;
 }
 
+fn should_skip_coverage(options: &Options) -> bool {
+    options.no_coverage || options.use_existing_coverage || options.scan
+}
+
+fn is_scoped_coverage(options: &Options) -> bool {
+    options.changed
+        || options.changed_lines
+        || options.lines.is_some()
+        || !options.positionals.is_empty()
+}
+
+fn run_override_coverage_cmd(cmd_str: &str, root: &Path, verbose: bool) -> i32 {
+    use crate::runner::{Command, Runner};
+    let result = CommandRunner::new(verbose).run(&Command::Shell(cmd_str.to_string()), root, None);
+    if result.code == 0 {
+        return 0;
+    }
+    eprintln!(
+        "Coverage command exited {}. Reports already on disk will not be read.",
+        result.code
+    );
+    let lines: Vec<&str> = result.output.lines().collect();
+    let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+    if !tail.is_empty() {
+        eprintln!("{tail}");
+    }
+    result.code
+}
+
 fn prepare_coverage<P: CliProvider>(
     options: &Options,
     root: &Path,
     files: &[PathBuf],
     provider: &P,
 ) -> i32 {
-    if options.no_coverage || options.use_existing_coverage || options.scan {
+    if should_skip_coverage(options) {
         return 0;
     }
     let _cov_lock = ub_runtime::acquire_repo_lock(
@@ -899,29 +928,9 @@ fn prepare_coverage<P: CliProvider>(
     )
     .ok();
     if let Some(cmd_str) = &options.coverage_command {
-        use crate::runner::{Command, Runner};
-        let result =
-            CommandRunner::new(options.verbose).run(&Command::Shell(cmd_str.clone()), root, None);
-        if result.code != 0 {
-            eprintln!(
-                "Coverage command exited {}. Reports already on disk will not be read.",
-                result.code
-            );
-            let lines: Vec<&str> = result.output.lines().collect();
-            let start = lines.len().saturating_sub(20);
-            let tail = lines[start..].join("\n");
-            if !tail.is_empty() {
-                eprintln!("{tail}");
-            }
-            return result.code;
-        }
-        return 0;
+        return run_override_coverage_cmd(cmd_str, root, options.verbose);
     }
-    let scoped = options.changed
-        || options.changed_lines
-        || options.lines.is_some()
-        || !options.positionals.is_empty();
-    provider.run_coverage_scoped(root, files, scoped)
+    provider.run_coverage_scoped(root, files, is_scoped_coverage(options))
 }
 
 fn coverage_for<P: CliProvider>(
@@ -1607,6 +1616,74 @@ struct BatchScanCtx<'a, P> {
     provider: &'a P,
 }
 
+struct BatchSiteFilter<'a> {
+    language: &'a str,
+    file_key: &'a str,
+    path: &'a Path,
+    source: &'a str,
+    digests: &'a HashMap<(String, String), String>,
+}
+
+fn filter_batch_sites_with_killer_cache<P: CliProvider + Sync>(
+    ctx: &BatchScanCtx<'_, P>,
+    killer_cache: &mut Option<KillerCache>,
+    info: &BatchSiteFilter<'_>,
+    selected: Vec<Site>,
+) -> Vec<Site> {
+    let Some(cache) = killer_cache.as_mut() else {
+        return selected;
+    };
+    if selected.is_empty() {
+        return selected;
+    }
+    let runner_fp = runner_fingerprint(&RunnerKey {
+        language: info.language,
+        test_command: ctx.options.test_command.as_deref(),
+        xcode_scheme: ctx.options.xcode_scheme.as_deref(),
+        xcode_destination: ctx.options.xcode_destination.as_deref(),
+    });
+    let tree_fp = cache.current_tree_fingerprint(ctx.root, info.path, info.source, ctx.provider);
+    let kctx = KillContext {
+        file_key: info.file_key,
+        runner_fp: &runner_fp,
+        digests: info.digests,
+        test_tree_fp: tree_fp.as_deref(),
+        killers: None,
+    };
+    cache.partition_cached_kills(ctx.root, &selected, &kctx).0
+}
+
+struct BatchSiteSelection {
+    file_key: String,
+    digests: HashMap<(String, String), String>,
+    selected: Vec<Site>,
+}
+
+fn select_batch_sites<P: CliProvider + Sync>(
+    ctx: &BatchScanCtx<'_, P>,
+    manifests: &mut ManifestStampCache,
+    path: &Path,
+    source: &str,
+) -> Option<BatchSiteSelection> {
+    let cov = coverage_for(ctx.options, ctx.root, path, ctx.provider);
+    let lookup = lookup_file_cache_resolved(ctx.session, manifests, path, ctx.root, ctx.provider);
+    let file_key = lookup.file_key?;
+    let found = match lookup.cached_sites {
+        Some(cached) => cached.to_vec(),
+        None => ctx.provider.sites_in_file(source, path, ctx.root, &file_key),
+    };
+    let covered = coverage_map(&found, cov.as_ref(), ctx.options.no_coverage);
+    let history = ctx.history_index.get(&file_key).unwrap_or(ctx.empty_history);
+    let digests = ctx.provider.form_digests(source, path, ctx.root);
+    let eff_lines = effective_lines(ctx.options.lines.as_ref(), Some(&file_key), ctx.changed_lines);
+    let selected = select_sites(&found, &covered, history, &digests, ctx.options.mutate_all, eff_lines.as_deref());
+    Some(BatchSiteSelection {
+        file_key,
+        digests,
+        selected,
+    })
+}
+
 fn build_single_batch_target<P: CliProvider + Sync>(
     ctx: &BatchScanCtx<'_, P>,
     manifests: &mut ManifestStampCache,
@@ -1619,42 +1696,20 @@ fn build_single_batch_target<P: CliProvider + Sync>(
     }
     let original = std::fs::read(path).ok()?;
     let source = String::from_utf8(original.clone()).ok()?;
-    let cov = coverage_for(ctx.options, ctx.root, path, ctx.provider);
-    let lookup = lookup_file_cache_resolved(ctx.session, manifests, path, ctx.root, ctx.provider);
-    let file_key = lookup.file_key.as_deref()?;
-    let found = match lookup.cached_sites {
-        Some(cached) => cached.to_vec(),
-        None => ctx.provider.sites_in_file(&source, path, ctx.root, file_key),
+    let sel = select_batch_sites(ctx, manifests, path, &source)?;
+    let info = BatchSiteFilter {
+        language,
+        file_key: &sel.file_key,
+        path,
+        source: &source,
+        digests: &sel.digests,
     };
-    let covered = coverage_map(&found, cov.as_ref(), ctx.options.no_coverage);
-    let history = ctx.history_index.get(file_key).unwrap_or(ctx.empty_history);
-    let digests = ctx.provider.form_digests(&source, path, ctx.root);
-    let eff_lines = effective_lines(ctx.options.lines.as_ref(), Some(file_key), ctx.changed_lines);
-    let mut selected = select_sites(&found, &covered, history, &digests, ctx.options.mutate_all, eff_lines.as_deref());
-    if let Some(cache) = killer_cache.as_mut()
-        && !selected.is_empty()
-    {
-        let runner_fp = runner_fingerprint(&RunnerKey {
-            language,
-            test_command: ctx.options.test_command.as_deref(),
-            xcode_scheme: ctx.options.xcode_scheme.as_deref(),
-            xcode_destination: ctx.options.xcode_destination.as_deref(),
-        });
-        let tree_fp = cache.current_tree_fingerprint(ctx.root, path, &source, ctx.provider);
-        let kctx = KillContext {
-            file_key,
-            runner_fp: &runner_fp,
-            digests: &digests,
-            test_tree_fp: tree_fp.as_deref(),
-            killers: None,
-        };
-        selected = cache.partition_cached_kills(ctx.root, &selected, &kctx).0;
-    }
-    (!selected.is_empty()).then(|| BatchProbeTarget {
-        rel: file_key.to_string(),
+    let remaining = filter_batch_sites_with_killer_cache(ctx, killer_cache, &info, sel.selected);
+    (!remaining.is_empty()).then_some(BatchProbeTarget {
+        rel: sel.file_key,
         original,
         language,
-        selected,
+        selected: remaining,
     })
 }
 
@@ -2720,6 +2775,33 @@ mod tests {
             ..ctx_default
         };
         assert!(collect_batch_probe_targets(&ctx_no_persist, &mut manifests, &mut kc, &files).is_empty());
+
+        // Non-schemata extension is skipped by build_single_batch_target.
+        let txt = root.join("notes.txt");
+        std::fs::write(&txt, "hi\n").unwrap();
+        assert!(build_single_batch_target(&ctx_default, &mut manifests, &mut kc, &txt).is_none());
+
+        // Override coverage command paths (success and nonzero failure).
+        let ok_cmd = if cfg!(windows) { "exit /b 0" } else { "true" };
+        let fail_cmd = if cfg!(windows) { "echo boom && exit /b 5" } else { "echo boom && exit 5" };
+        assert_eq!(
+            prepare_coverage(
+                &Options { coverage_command: Some(ok_cmd.into()), ..Options::default() },
+                &root,
+                &[],
+                &TsProv,
+            ),
+            0
+        );
+        assert_eq!(
+            prepare_coverage(
+                &Options { coverage_command: Some(fail_cmd.into()), ..Options::default() },
+                &root,
+                &[],
+                &TsProv,
+            ),
+            5
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
