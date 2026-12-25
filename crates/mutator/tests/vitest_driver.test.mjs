@@ -1387,7 +1387,7 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
             id: 't1',
             name: 't1',
             options: { concurrent: true },
-            meta: () => ({ __mutHits: [1, 2], __mutInfects: [1], __mutModuleHits: [9], __mutModuleInfects: [9] }),
+            meta: () => ({ __mutProbeRan: true, __mutHits: [1, 2], __mutInfects: [1], __mutModuleHits: [9], __mutModuleInfects: [9] }),
             diagnostic: () => ({ duration: 5 }),
           },
           {
@@ -1401,10 +1401,12 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
     },
   ], path.resolve('.'));
   assert.equal(modDiag[0].hasConcurrent, true);
+  assert.equal(modDiag[0].probeLoaded, true);
   assert.deepEqual(modDiag[0].moduleInfects, [9]);
   assert.deepEqual(modDiag[0].tests[0].infects, [1]);
   assert.equal(modDiag[0].tests[1].id, '');
   assert.equal(modDiag[0].tests[1].fullName, 'bare');
+  assert.equal(modDiag[1].probeLoaded, false);
   assert.deepEqual(modDiag[1].tests, []);
 
   resetDriverState();

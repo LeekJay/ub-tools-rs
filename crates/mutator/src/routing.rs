@@ -358,7 +358,8 @@ impl CoverageRouter {
         let Some(plan) = probe_plan else {
             return Self::inactive(Vec::new(), all_specs_ordered, concurrent_specs);
         };
-        if sorted_diags.is_empty() || !any_file_probe_hit(plan, &sorted_diags) {
+        let probe_loaded = sorted_diags.iter().any(|d| d.probe_loaded);
+        if sorted_diags.is_empty() || (!any_file_probe_hit(plan, &sorted_diags) && !probe_loaded) {
             return Self::inactive(
                 vec![None; plan.site_probe_ids.len()],
                 all_specs_ordered,
@@ -660,6 +661,7 @@ mod tests {
                 rel_path: "slow.spec.ts".into(),
                 duration_ms: 500.0,
                 has_concurrent: false,
+                probe_loaded: false,
                 module_hits: vec![],
                 module_infects: vec![],
                 tests: vec![
@@ -681,6 +683,7 @@ mod tests {
                 rel_path: "fast.spec.ts".into(),
                 duration_ms: 20.0,
                 has_concurrent: false,
+                probe_loaded: false,
                 module_hits: vec![],
                 module_infects: vec![],
                 tests: vec![
@@ -751,6 +754,7 @@ mod tests {
             rel_path: "a.spec.ts".into(),
             duration_ms: 10.0,
             has_concurrent: false,
+            probe_loaded: false,
             module_hits: vec![],
             module_infects: vec![],
             tests: vec![
@@ -806,6 +810,7 @@ mod tests {
                 rel_path: "same.spec.ts".into(),
                 duration_ms: 10.0,
                 has_concurrent: false,
+                probe_loaded: false,
                 module_hits: vec![],
                 module_infects: vec![],
                 tests: vec![
@@ -833,6 +838,7 @@ mod tests {
                 rel_path: "conc.spec.ts".into(),
                 duration_ms: 5.0,
                 has_concurrent: true,
+                probe_loaded: false,
                 module_hits: vec![],
                 module_infects: vec![],
                 tests: vec![TestCaseDiag {
@@ -879,6 +885,7 @@ mod tests {
                 rel_path: format!("s{i}.spec.ts"),
                 duration_ms: 1.0,
                 has_concurrent: false,
+                probe_loaded: false,
                 module_hits: vec![],
                 module_infects: vec![],
                 tests: vec![TestCaseDiag {
@@ -944,6 +951,7 @@ mod tests {
             rel_path: "edge.spec.ts".into(),
             duration_ms: 10.0,
             has_concurrent: false,
+            probe_loaded: false,
             module_hits: vec![],
             module_infects: vec![],
             tests: vec![
@@ -966,5 +974,40 @@ mod tests {
         assert!(matches!(router.route_for_site(2), SiteRoute::NotCoveredInTier));
         let touch = touch_for_spec_diag(&diags[0], 1).expect("unnamed hit touch");
         assert!(touch.whole_spec);
+    }
+
+    #[test]
+    fn zero_hits_distinguishes_probe_loaded_mock_tier_from_inactive_probe() {
+        let plan = ProbePlan {
+            instrumented: vec![],
+            site_probe_ids: vec![Some(1)],
+            site_infection_sound: vec![false],
+            probe_count: 1,
+        };
+        let mocked_diag = vec![SpecDiag {
+            rel_path: "mocked.spec.ts".into(),
+            duration_ms: 5.0,
+            probe_loaded: true,
+            ..SpecDiag::default()
+        }];
+        let active_router = CoverageRouter::build(Some(&plan), &mocked_diag);
+        assert!(active_router.is_probe_active());
+        assert!(matches!(
+            active_router.route_for_site(0),
+            SiteRoute::NotCoveredInTier
+        ));
+
+        let legacy_diag = vec![SpecDiag {
+            rel_path: "legacy.spec.ts".into(),
+            duration_ms: 5.0,
+            probe_loaded: false,
+            ..SpecDiag::default()
+        }];
+        let inactive_router = CoverageRouter::build(Some(&plan), &legacy_diag);
+        assert!(!inactive_router.is_probe_active());
+        assert!(matches!(
+            inactive_router.route_for_site(0),
+            SiteRoute::AllInTier
+        ));
     }
 }

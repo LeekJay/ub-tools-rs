@@ -1711,29 +1711,33 @@ fn run_tier_workers<'s, R: Runner + Sync>(
     remaining: &[(usize, &'s Site)],
     work_plan: TierWorkPlan<'s>,
 ) -> Vec<(usize, &'s Site)> {
+    let has_work = work_plan.effective_work_units() > 0;
     let survivors: Mutex<Vec<(usize, &'s Site)>> = Mutex::new(Vec::new());
     for (orig_idx, site, outcome) in work_plan.skipped {
         finish_site_outcome(ctx, orig_idx, site, outcome, &survivors);
     }
-    let batch_queue = Mutex::new(work_plan.packed_batches);
-    let sch_queue = Mutex::new(work_plan.single_sch);
-    let fb_queue = Mutex::new(work_plan.fallbacks);
+    if has_work {
+        let batch_queue = Mutex::new(work_plan.packed_batches);
+        let sch_queue = Mutex::new(work_plan.single_sch);
+        let fb_queue = Mutex::new(work_plan.fallbacks);
 
-    std::thread::scope(|scope| {
-        for slot in slots.iter_mut() {
-            let batch_ref = &batch_queue;
-            let sch_ref = &sch_queue;
-            let fb_ref = &fb_queue;
-            let surv_ref = &survivors;
-            scope.spawn(move || {
-                let track =
-                    process_schematized_queue(ctx, slot, batch_ref, sch_ref, remaining, surv_ref);
-                // Run canary BEFORE fallback sites recycle the persistent worker thread.
-                verify_canary_and_recheck(ctx, slot, &track, surv_ref);
-                process_fallback_queue(ctx, slot, fb_ref, surv_ref);
-            });
-        }
-    });
+        std::thread::scope(|scope| {
+            for slot in slots.iter_mut() {
+                let batch_ref = &batch_queue;
+                let sch_ref = &sch_queue;
+                let fb_ref = &fb_queue;
+                let surv_ref = &survivors;
+                scope.spawn(move || {
+                    let track = process_schematized_queue(
+                        ctx, slot, batch_ref, sch_ref, remaining, surv_ref,
+                    );
+                    // Run canary BEFORE fallback sites recycle the persistent worker thread.
+                    verify_canary_and_recheck(ctx, slot, &track, surv_ref);
+                    process_fallback_queue(ctx, slot, fb_ref, surv_ref);
+                });
+            }
+        });
+    }
 
     let mut next_rem = survivors.into_inner().expect("survivors unwrap");
     next_rem.sort_by_key(|(orig_idx, _)| *orig_idx);
@@ -1763,6 +1767,39 @@ struct SchemataTierStep<'a> {
     is_final: bool,
     config: &'a VitestConfig,
     cached_batch: Option<&'a CachedSchemataBatch>,
+}
+
+fn log_tier_plan(file_key: &str, work_plan: &TierWorkPlan<'_>) {
+    let skipped = work_plan.skipped.len();
+    let packed = work_plan.packed_batches.len();
+    if skipped > 0 || packed > 0 {
+        eprintln!(
+            "[mutator] PLAN  {file_key} (skipped={skipped}, packed={packed}, single={}, fallback={})",
+            work_plan.single_sch.len(),
+            work_plan.fallbacks.len()
+        );
+    }
+}
+
+fn select_tier_workers(
+    effective_work_units: usize,
+    pool: &ReusableSchemataPool,
+    max_workers: Option<usize>,
+    baseline_seconds: f64,
+) -> usize {
+    if effective_work_units == 0 {
+        return 1;
+    }
+    let warm_total = 1 + (1..pool.workers.len())
+        .filter(|&i| pool.workers[i].is_some())
+        .count();
+    choose_effective_workers(
+        effective_work_units,
+        max_workers,
+        warm_total,
+        baseline_seconds,
+        pool.boot_seconds,
+    )
 }
 
 fn execute_schemata_tier<'s, R: Runner + Sync>(
@@ -1799,15 +1836,12 @@ fn execute_schemata_tier<'s, R: Runner + Sync>(
     let router = CoverageRouter::build(Some(&probe_plan), &ready.diagnostics);
     let work_plan = build_tier_work_plan(remaining, &state.bundle.plan, &router);
     let effective_work_units = work_plan.effective_work_units();
-    let warm_total = 1 + (1..pool.workers.len())
-        .filter(|&i| pool.workers[i].is_some())
-        .count();
-    let effective_workers = choose_effective_workers(
+    log_tier_plan(state.args.req.file_key, &work_plan);
+    let effective_workers = select_tier_workers(
         effective_work_units,
+        pool,
         state.args.req.max_workers,
-        warm_total,
         ready.seconds,
-        pool.boot_seconds,
     );
 
     if step.idx == 0 {
@@ -1824,7 +1858,12 @@ fn execute_schemata_tier<'s, R: Runner + Sync>(
     }
 
     let canary_triggered = AtomicBool::new(false);
-    let mut slots = build_slot_runtimes(pool, ready.worker0, effective_workers, &ready.active_config);
+    let mut slots = if effective_work_units == 0 {
+        pool.workers[0] = Some(ready.worker0);
+        Vec::new()
+    } else {
+        build_slot_runtimes(pool, ready.worker0, effective_workers, &ready.active_config)
+    };
     let shared_ctx = SharedTierCtx {
         req: state.args.req,
         runner: state.runner,
@@ -2995,6 +3034,135 @@ export async function createVitest(_mode, cli) {
         };
         assert_eq!(bundle.file_specs.len(), 2, "ImportGraph must compile multi-file batch bundle");
         assert!(bundle.batch_plans.is_some());
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mocked_tier_with_probe_loaded_skips_all_mutant_runs_on_single_worker() {
+        let source = "export function g(x: number) { return x > 0; }\n";
+        let (tmp, src_path) = make_fake_vitest_repo(
+            "schemata_mocked_tier",
+            r#"
+import fs from 'node:fs';
+import path from 'node:path';
+export async function createVitest() {
+  fs.appendFileSync(path.join(process.cwd(), 'boots.log'), 'boot\n');
+  let active = 0;
+  let probing = false;
+  const proj = {
+    config: { bail: 1, isolate: true },
+    serializedConfig: { bail: 1 },
+    provide(k, v) {
+      if (k === '__mutator_active__') active = v;
+      if (k === '__mutator_probing__') probing = v;
+    },
+    createSpecification(moduleId, opts) { return { moduleId, testIds: opts?.testIds || [], project: proj }; },
+    vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } },
+  };
+  return {
+    config: { root: process.cwd(), bail: 1, isolate: true },
+    projects: [proj],
+    provide(k, v) {
+      if (k === '__mutator_active__') active = v;
+      if (k === '__mutator_probing__') probing = v;
+    },
+    state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+    watcher: { changedTests: new Set(), invalidates: new Set() },
+    async getRelevantTestSpecifications(filters) {
+      return (filters || []).map((f) => ({ moduleId: f, project: proj }));
+    },
+    async runTestSpecifications(specs) {
+      const spec = specs[0]?.moduleId || '';
+      const logLine = JSON.stringify({ spec, active, probing });
+      fs.appendFileSync(path.join(process.cwd(), 'runs.log'), logLine + '\n');
+      const isTier0 = spec.includes('t0');
+      const meta = isTier0
+        ? { __mutProbeRan: true, __mutHits: [1], __mutInfects: [1] }
+        : { __mutProbeRan: true, __mutHits: [], __mutInfects: [] };
+      return {
+        testModules: [{
+          moduleId: spec,
+          ok: () => true,
+          errors: () => [],
+          children: {
+            allTests: () => [
+              { id: 't1', name: 't1', meta: () => meta, result: () => ({ state: 'passed' }) },
+            ],
+          },
+        }],
+        unhandledErrors: [],
+      };
+    },
+    async close() {},
+  };
+}
+"#,
+            source,
+        );
+        let site = sites_in_file(source, &src_path, &tmp, "src/demo.ts")
+            .into_iter()
+            .find(|s| s.original == ">")
+            .expect("expected > site");
+        let tier0 = make_vitest_cfg(vec!["t0.spec.ts".into()], FilterSource::Explicit, Some(true));
+        let tier1 = make_vitest_cfg(vec!["t1.spec.ts".into()], FilterSource::Explicit, Some(true));
+        let fallback = Command::Argv(vec!["vitest".into()]);
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(tier0.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let empty = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &tmp,
+            source: &src_path,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: source.as_bytes(),
+            selected: std::slice::from_ref(&site),
+            plan: &plan,
+            importers: &empty,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(2),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        };
+        let mut pool = None;
+        let mut baselines = BaselineCache::new();
+        let tiers = [tier0.clone(), tier1];
+        let res = execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &req,
+                config: &tier0,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: &tiers,
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        );
+        match res {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
+                assert_eq!(outcomes.get(&site.mutation_id).map(String::as_str), Some("survived"));
+            }
+            _ => panic!("expected Completed"),
+        }
+        let runs = std::fs::read_to_string(tmp.join("runs.log")).unwrap();
+        let tier1_mutant_runs = runs
+            .lines()
+            .filter(|l| l.contains("t1.spec.ts") && l.contains(r#""probing":false"#))
+            .count();
+        assert_eq!(tier1_mutant_runs, 0, "mocked tier 1 must skip all mutant runs:\n{runs}");
+        let boots = std::fs::read_to_string(tmp.join("boots.log")).unwrap();
+        assert_eq!(boots.lines().count(), 1, "mocked tier 1 must reuse single worker:\n{boots}");
         drop(pool);
         let _ = std::fs::remove_dir_all(&tmp);
     }

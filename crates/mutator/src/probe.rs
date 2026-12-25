@@ -400,6 +400,7 @@ function flushHits(ctx) {
   testHits = null;
   testInfects = null;
   if (ctx && ctx.task && ctx.task.meta) {
+    ctx.task.meta.__mutProbeRan = true;
     mergeMetaIds(ctx.task.meta, '__mutHits', hits);
     mergeMetaIds(ctx.task.meta, '__mutInfects', infects);
     mergeMetaIds(ctx.task.meta, '__mutModuleHits', moduleHits);

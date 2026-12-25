@@ -473,6 +473,7 @@ function extractTestDiag(tc, moduleHitsSet, moduleInfectsSet) {
   addMetaIds(moduleInfectsSet, meta?.__mutModuleInfects);
   return {
     concurrent: Boolean(tc.options?.concurrent === true),
+    probeRan: Boolean(meta?.__mutProbeRan),
     entry: buildTestDiagEntry(tc, meta),
   };
 }
@@ -486,16 +487,19 @@ function extractSingleSpecDiag(mod, cwd) {
   const moduleHitsSet = new Set();
   const moduleInfectsSet = new Set();
   let hasConcurrent = false;
+  let probeLoaded = false;
   const tests = [];
   for (const tc of readModuleTests(mod)) {
     const parsed = extractTestDiag(tc, moduleHitsSet, moduleInfectsSet);
     hasConcurrent = hasConcurrent || parsed.concurrent;
+    probeLoaded = probeLoaded || parsed.probeRan;
     tests.push(parsed.entry);
   }
   return {
     relPath: toRelPosix(mod.moduleId || '', cwd),
     durationMs: moduleDurationMs(mod),
     hasConcurrent,
+    probeLoaded,
     moduleHits: Array.from(moduleHitsSet),
     moduleInfects: Array.from(moduleInfectsSet),
     tests,

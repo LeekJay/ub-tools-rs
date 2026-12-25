@@ -145,6 +145,8 @@ pub(crate) struct SpecDiag {
     #[serde(default)]
     pub has_concurrent: bool,
     #[serde(default)]
+    pub probe_loaded: bool,
+    #[serde(default)]
     pub module_hits: Vec<usize>,
     #[serde(default)]
     pub module_infects: Vec<usize>,
