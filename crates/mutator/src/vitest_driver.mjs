@@ -344,7 +344,11 @@ function recordModuleErrors(mod, counts, tailLines) {
 
 function recordFailedTestCase(tc, result, counts, tailLines) {
   counts.failedTests += 1;
-  if (!counts.failingTestId && tc.id) counts.failingTestId = String(tc.id);
+  if (tc.id) {
+    const tid = String(tc.id);
+    if (!counts.failingTestId) counts.failingTestId = tid;
+    counts.failingTestIds.add(tid);
+  }
   const firstErr = Array.isArray(result.errors) ? result.errors[0] : null;
   tailLines.push(`FAIL ${tc.fullName || tc.name}: ${errorText(firstErr)}`);
 }
@@ -371,6 +375,9 @@ function recordTestModule(mod, counts, tailLines) {
   const modFailed = typeof mod.ok === 'function' && mod.ok() === false;
   if (modFailed && errCount === 0 && counts.failedTests === prevFailed) {
     counts.moduleFailures += 1;
+  }
+  if ((modFailed || errCount > 0 || counts.failedTests > prevFailed) && mod.moduleId) {
+    counts.failingSpecRels.add(toRelPosix(mod.moduleId, workerCwd));
   }
 }
 
@@ -403,7 +410,15 @@ function isRunPassing(counts, unhandledErrors, exitCode, testModules) {
 
 function summarizeRun(res, vitestInstance) {
   const testModules = extractTestModules(res, vitestInstance);
-  const counts = { totalTests: 0, executedTests: 0, failedTests: 0, moduleFailures: 0, failingTestId: null };
+  const counts = {
+    totalTests: 0,
+    executedTests: 0,
+    failedTests: 0,
+    moduleFailures: 0,
+    failingTestId: null,
+    failingTestIds: new Set(),
+    failingSpecRels: new Set(),
+  };
   const tailLines = [];
   for (const mod of testModules) recordTestModule(mod, counts, tailLines);
   const unhandledErrors = countUnhandledErrors(res, vitestInstance, counts, tailLines);
@@ -414,6 +429,8 @@ function summarizeRun(res, vitestInstance) {
     executedTests: counts.executedTests,
     failedTests: counts.failedTests,
     failingTestId: counts.failingTestId,
+    failingTestIds: Array.from(counts.failingTestIds),
+    failingSpecRels: Array.from(counts.failingSpecRels),
     unhandledErrors,
     exitCode,
     passed: isRunPassing(counts, unhandledErrors, exitCode, testModules),
@@ -436,9 +453,10 @@ function readTestDurationMs(tc) {
   return tcDiag ? Number(tcDiag.duration) || 0 : 0;
 }
 
-function extractTestDiag(tc, moduleHitsSet) {
+function extractTestDiag(tc, moduleHitsSet, moduleInfectsSet) {
   const meta = typeof tc.meta === 'function' ? tc.meta() : null;
   for (const id of collectNumericIds(meta?.__mutModuleHits)) moduleHitsSet.add(id);
+  for (const id of collectNumericIds(meta?.__mutModuleInfects)) moduleInfectsSet.add(id);
   const fullName = tc.fullName || tc.name || '';
   return {
     concurrent: Boolean(tc.options?.concurrent === true),
@@ -447,17 +465,19 @@ function extractTestDiag(tc, moduleHitsSet) {
       fullName: String(fullName),
       durationMs: readTestDurationMs(tc),
       hits: collectNumericIds(meta?.__mutHits),
+      infects: collectNumericIds(meta?.__mutInfects),
     },
   };
 }
 
 function extractSingleSpecDiag(mod, cwd) {
   const moduleHitsSet = new Set();
+  const moduleInfectsSet = new Set();
   let hasConcurrent = false;
   const tests = [];
   const allTests = mod.children && typeof mod.children.allTests === 'function' ? mod.children.allTests() : [];
   for (const tc of allTests) {
-    const parsed = extractTestDiag(tc, moduleHitsSet);
+    const parsed = extractTestDiag(tc, moduleHitsSet, moduleInfectsSet);
     if (parsed.concurrent) hasConcurrent = true;
     tests.push(parsed.entry);
   }
@@ -466,6 +486,7 @@ function extractSingleSpecDiag(mod, cwd) {
     durationMs: moduleDurationMs(mod),
     hasConcurrent,
     moduleHits: Array.from(moduleHitsSet),
+    moduleInfects: Array.from(moduleInfectsSet),
     tests,
   };
 }
@@ -844,6 +865,12 @@ function sendRunResult(id, seconds, summary, dirty, extra = {}) {
   };
   if (extra.failingSpecRel) payload.failingSpecRel = extra.failingSpecRel;
   if (extra.failingTestId) payload.failingTestId = extra.failingTestId;
+  if (Array.isArray(extra.failingSpecRels) && extra.failingSpecRels.length > 0) {
+    payload.failingSpecRels = extra.failingSpecRels;
+  }
+  if (Array.isArray(extra.failingTestIds) && extra.failingTestIds.length > 0) {
+    payload.failingTestIds = extra.failingTestIds;
+  }
   if (extra.specDiagnostics) payload.specDiagnostics = extra.specDiagnostics;
   send(payload);
 }
@@ -873,13 +900,40 @@ function buildRunExtra(summary, routed, msg) {
     const failingId = findFailingModuleId(summary.testModules);
     if (failingId) extra.failingSpecRel = toRelPosix(failingId, workerCwd);
     if (summary.failingTestId) extra.failingTestId = summary.failingTestId;
-    if (!routed) promoteFailingSpec(specs, summary.testModules);
+    if (Array.isArray(summary.failingSpecRels) && summary.failingSpecRels.length > 0) {
+      extra.failingSpecRels = summary.failingSpecRels;
+    }
+    if (Array.isArray(summary.failingTestIds) && summary.failingTestIds.length > 0) {
+      extra.failingTestIds = summary.failingTestIds;
+    }
+    if (!routed && !msg.disableBail) promoteFailingSpec(specs, summary.testModules);
   }
   if (msg.collectDiagnostics === true) {
     extra.specDiagnostics = extractSpecDiagnostics(summary.testModules, workerCwd);
     if (msg.sortShortestFirst === true) sortSpecsShortestFirst(specs, extra.specDiagnostics, workerCwd);
   }
   return extra;
+}
+
+function snapshotBailTargets(vitestInstance) {
+  const targets = [];
+  if (vitestInstance.config) targets.push([vitestInstance.config, vitestInstance.config.bail]);
+  for (const project of vitestInstance.projects || []) {
+    if (project && project.config) targets.push([project.config, project.config.bail]);
+    if (project && project.serializedConfig) {
+      targets.push([project.serializedConfig, project.serializedConfig.bail]);
+    }
+  }
+  return targets;
+}
+
+function applyDisableBail(vitestInstance, disableBail) {
+  if (disableBail !== true) return () => {};
+  const targets = snapshotBailTargets(vitestInstance);
+  for (const [cfg] of targets) cfg.bail = 0;
+  return () => {
+    for (const [cfg, prev] of targets) cfg.bail = prev === undefined ? 1 : prev;
+  };
 }
 
 async function prepareRunRequest(msg, isSchemata) {
@@ -922,6 +976,7 @@ async function handleRun(msg) {
   const isSchemata = Boolean(schemataState && schemataState.entries.length > 0);
   await prepareRunRequest(msg, isSchemata);
   const detachProbe = attachProbeSetupFile(vitest, msg.probeSetupFile || null);
+  const restoreBail = applyDisableBail(vitest, msg.disableBail);
   const routed = resolveRoutedSpecs(specs, msg.routeSpecs, workerCwd);
   try {
     const summary = await runSpecsWithFallback(routed || specs, routed, msg);
@@ -932,6 +987,7 @@ async function handleRun(msg) {
   } catch (err) {
     await handleRunFailure(msg, isSchemata, t0, err);
   } finally {
+    restoreBail();
     detachProbe();
   }
 }

@@ -30,7 +30,7 @@ use crate::overlay::{
 };
 use crate::path_util::{relative_posix, resolve_path};
 use crate::probe::{BatchProbeTarget, ProbePlan};
-use crate::routing::{CoverageRouter, SiteRoute};
+use crate::routing::{CoverageRouter, PackedBatch, PackedSiteEntry, SiteRoute, pack_disjoint_sites};
 use crate::runner::{BaselineCache, BaselineKey, Command, Runner, SchemataMode, display_command};
 use crate::schemata::{SchemataPlan, SchemataSiteMode, compile_schemata_with_offset};
 use crate::vitest::{
@@ -399,8 +399,10 @@ fn prepare_bundle(
     let target_abs_posix = resolve_path(req.source)
         .to_string_lossy()
         .replace('\\', "/");
-    let use_batch = first_tier.filter_source == FilterSource::Explicit
-        && batch_targets.len() > 1
+    let use_batch = matches!(
+        first_tier.filter_source,
+        FilterSource::Explicit | FilterSource::ImportGraph
+    ) && batch_targets.len() > 1
         && batch_targets.iter().any(|t| t.rel == relative);
     if use_batch {
         let bkey = (
@@ -433,17 +435,19 @@ fn prepare_bundle(
 }
 
 fn probe_plan_from_schemata(plan: &SchemataPlan, remaining: &[(usize, &Site)]) -> ProbePlan {
-    let site_probe_ids: Vec<Option<usize>> = remaining
-        .iter()
-        .map(|&(orig_idx, _)| {
-            let sp = &plan.site_plans[orig_idx];
-            (sp.mode == SchemataSiteMode::Schematized).then_some(sp.site_index)
-        })
-        .collect();
+    let mut site_probe_ids = Vec::with_capacity(remaining.len());
+    let mut site_infection_sound = Vec::with_capacity(remaining.len());
+    for &(orig_idx, _) in remaining {
+        let sp = &plan.site_plans[orig_idx];
+        let is_sch = sp.mode == SchemataSiteMode::Schematized;
+        site_probe_ids.push(is_sch.then_some(sp.site_index));
+        site_infection_sound.push(is_sch && sp.infection_sound);
+    }
     let probe_count = site_probe_ids.iter().flatten().count();
     ProbePlan {
         instrumented: Vec::new(),
         site_probe_ids,
+        site_infection_sound,
         probe_count,
     }
 }
@@ -837,6 +841,14 @@ fn survived_fallback_outcome() -> SiteRunOutcome {
     SiteRunOutcome {
         status: "survived".to_string(),
         label: "SURVIVED",
+        seconds: 0.0,
+    }
+}
+
+fn no_infection_outcome() -> SiteRunOutcome {
+    SiteRunOutcome {
+        status: "survived".to_string(),
+        label: "SURVIVED (no-infection)",
         seconds: 0.0,
     }
 }
@@ -1279,6 +1291,10 @@ fn run_one_schematized_site<'s, R: Runner>(
             finish_site_outcome(ctx, orig_idx, site, survived_fallback_outcome(), survivors);
             return;
         }
+        SiteRoute::NotInfectedInTier => {
+            finish_site_outcome(ctx, orig_idx, site, no_infection_outcome(), survivors);
+            return;
+        }
         SiteRoute::AllInTier => None,
         SiteRoute::Scoped(routes) => Some(routes),
     };
@@ -1294,10 +1310,192 @@ fn run_one_schematized_site<'s, R: Runner>(
     finish_site_outcome(ctx, orig_idx, site, outcome, survivors);
 }
 
+fn matching_killer_spec(
+    entry: &PackedSiteEntry,
+    failing_tests: &HashSet<&str>,
+    failing_specs: &HashSet<String>,
+) -> Option<String> {
+    for r in &entry.routed {
+        let hit = if r.test_ids.is_empty() {
+            let key = if cfg!(windows) {
+                r.rel_path.to_ascii_lowercase()
+            } else {
+                r.rel_path.clone()
+            };
+            failing_specs.contains(&key)
+        } else {
+            r.test_ids.iter().any(|tid| failing_tests.contains(tid.as_str()))
+        };
+        if hit {
+            return Some(r.rel_path.clone());
+        }
+    }
+    None
+}
+
+struct BatchOutcome<'a> {
+    seconds: f64,
+    failing_test_ids: &'a [String],
+    failing_spec_rels: &'a [String],
+}
+
+fn attribute_packed_batch<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    batch: &PackedBatch,
+    remaining: &[(usize, &'s Site)],
+    track: &mut SlotCanaryTrack<'s>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+    outcome: BatchOutcome<'_>,
+) {
+    let failing_tests: HashSet<&str> = outcome
+        .failing_test_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let failing_specs: HashSet<String> = outcome
+        .failing_spec_rels
+        .iter()
+        .map(|s| {
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.clone()
+            }
+        })
+        .collect();
+    let per_site_secs = outcome.seconds / batch.sites.len().max(1) as f64;
+    record_route_for_canary(track, &Some(batch.union_routes.clone()));
+    for entry in &batch.sites {
+        let (_, site) = remaining[entry.local_idx];
+        if let Some(killer) = matching_killer_spec(entry, &failing_tests, &failing_specs) {
+            ctx.router.record_killer(&killer);
+            if !ctx.isolate_effective {
+                track.killed_while_noiso.push(KilledRecord {
+                    orig_idx: entry.orig_idx,
+                    site,
+                    route: Some(entry.routed.clone()),
+                });
+            }
+            finish_site_outcome(
+                ctx,
+                entry.orig_idx,
+                site,
+                SiteRunOutcome {
+                    status: "killed".to_string(),
+                    label: "KILLED",
+                    seconds: per_site_secs,
+                },
+                survivors,
+            );
+        } else {
+            finish_site_outcome(
+                ctx,
+                entry.orig_idx,
+                site,
+                SiteRunOutcome {
+                    status: "survived".to_string(),
+                    label: "SURVIVED",
+                    seconds: per_site_secs,
+                },
+                survivors,
+            );
+        }
+    }
+}
+
+fn fallback_batch_individually<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    batch: &PackedBatch,
+    remaining: &[(usize, &'s Site)],
+    track: &mut SlotCanaryTrack<'s>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    for entry in &batch.sites {
+        let (orig_idx, site) = remaining[entry.local_idx];
+        run_one_schematized_site(ctx, slot, (entry.local_idx, orig_idx, site), track, survivors);
+    }
+}
+
+fn run_one_packed_batch<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    batch: &PackedBatch,
+    remaining: &[(usize, &'s Site)],
+    track: &mut SlotCanaryTrack<'s>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    if ensure_slot_worker(ctx, slot, ctx.isolate_effective).is_err() {
+        fallback_batch_individually(ctx, slot, batch, remaining, track, survivors);
+        return;
+    }
+    let active_ids: Vec<usize> = batch.sites.iter().map(|e| e.active_id).collect();
+    let res = slot
+        .worker
+        .as_mut()
+        .expect("worker present")
+        .worker
+        .run_schemata_batch_routed(&active_ids, ctx.mutant_timeout, &batch.union_routes);
+    match res {
+        Ok(VitestRunOutcome::Completed {
+            passed,
+            dirty: false,
+            unhandled_errors: 0,
+            seconds,
+            failing_test_ids,
+            failing_spec_rels,
+            ..
+        }) if passed || !failing_test_ids.is_empty() || !failing_spec_rels.is_empty() => {
+            attribute_packed_batch(
+                ctx,
+                batch,
+                remaining,
+                track,
+                survivors,
+                BatchOutcome {
+                    seconds,
+                    failing_test_ids: &failing_test_ids,
+                    failing_spec_rels: &failing_spec_rels,
+                },
+            );
+        }
+        _ => {
+            if let Some(old) = slot.worker.take() {
+                old.worker.close();
+            }
+            fallback_batch_individually(ctx, slot, batch, remaining, track, survivors);
+        }
+    }
+}
+
+fn process_packed_queue<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    batch_queue: &Mutex<VecDeque<PackedBatch>>,
+    remaining: &[(usize, &'s Site)],
+    track: &mut SlotCanaryTrack<'s>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    loop {
+        if batch_queue.lock().expect("batch queue lock").is_empty() {
+            break;
+        }
+        if worker_needs_prepare(slot, ctx.bundle, ctx.isolate_effective) {
+            let _ = ensure_slot_worker(ctx, slot, ctx.isolate_effective);
+        }
+        let Some(batch) = batch_queue.lock().expect("batch queue lock").pop_front() else {
+            break;
+        };
+        run_one_packed_batch(ctx, slot, &batch, remaining, track, survivors);
+    }
+}
+
 fn process_schematized_queue<'s, R: Runner>(
     ctx: &SharedTierCtx<'_, R>,
     slot: &mut SlotRuntime,
+    batch_queue: &Mutex<VecDeque<PackedBatch>>,
     sch_queue: &Mutex<SiteQueue<'s>>,
+    remaining: &[(usize, &'s Site)],
     survivors: &Mutex<Vec<(usize, &'s Site)>>,
 ) -> SlotCanaryTrack<'s> {
     let mut track = SlotCanaryTrack {
@@ -1305,6 +1503,7 @@ fn process_schematized_queue<'s, R: Runner>(
         executed_specs: HashSet::new(),
         used_all_in_tier: false,
     };
+    process_packed_queue(ctx, slot, batch_queue, remaining, &mut track, survivors);
     loop {
         if sch_queue.lock().expect("schemata queue lock").is_empty() {
             break;
@@ -1335,26 +1534,78 @@ fn process_fallback_queue<'s, R: Runner>(
         }
         let route = match ctx.router.route_for_site(local_idx) {
             SiteRoute::Scoped(routes) => Some(routes),
-            SiteRoute::AllInTier | SiteRoute::NotCoveredInTier => None,
+            SiteRoute::AllInTier | SiteRoute::NotCoveredInTier | SiteRoute::NotInfectedInTier => {
+                None
+            }
         };
         let outcome = execute_site_on_slot(ctx, slot, orig_idx, site, route.as_deref());
         finish_site_outcome(ctx, orig_idx, site, outcome, survivors);
     }
 }
 
-fn build_partitioned_queues<'a>(
+struct TierWorkPlan<'a> {
+    skipped: Vec<(usize, &'a Site, SiteRunOutcome)>,
+    packed_batches: VecDeque<PackedBatch>,
+    single_sch: SiteQueue<'a>,
+    fallbacks: SiteQueue<'a>,
+}
+
+impl TierWorkPlan<'_> {
+    fn effective_work_units(&self) -> usize {
+        self.packed_batches.len() + self.single_sch.len() + self.fallbacks.len()
+    }
+}
+
+fn build_tier_work_plan<'a>(
     remaining: &[(usize, &'a Site)],
     plan: &SchemataPlan,
-) -> (SiteQueue<'a>, SiteQueue<'a>) {
-    let mut schematized = VecDeque::new();
+    router: &CoverageRouter,
+) -> TierWorkPlan<'a> {
+    let mut skipped = Vec::new();
+    let mut packable = Vec::new();
+    let mut single_sch = VecDeque::new();
     let mut fallbacks = VecDeque::new();
     for (local_idx, &(orig_idx, site)) in remaining.iter().enumerate() {
-        match plan.site_plans[orig_idx].mode {
-            SchemataSiteMode::Schematized => schematized.push_back((local_idx, orig_idx, site)),
-            SchemataSiteMode::FallbackInMemory => fallbacks.push_back((local_idx, orig_idx, site)),
+        let sp = &plan.site_plans[orig_idx];
+        if sp.mode == SchemataSiteMode::FallbackInMemory {
+            fallbacks.push_back((local_idx, orig_idx, site));
+            continue;
+        }
+        match router.route_for_site(local_idx) {
+            SiteRoute::NotCoveredInTier => {
+                skipped.push((orig_idx, site, survived_fallback_outcome()));
+            }
+            SiteRoute::NotInfectedInTier => {
+                skipped.push((orig_idx, site, no_infection_outcome()));
+            }
+            SiteRoute::AllInTier => {
+                single_sch.push_back((local_idx, orig_idx, site));
+            }
+            SiteRoute::Scoped(routed) => {
+                packable.push(PackedSiteEntry {
+                    local_idx,
+                    orig_idx,
+                    active_id: sp.site_index,
+                    routed,
+                });
+            }
         }
     }
-    (schematized, fallbacks)
+    let mut packed_batches = VecDeque::new();
+    for batch in pack_disjoint_sites(router, packable) {
+        if batch.sites.len() >= 2 {
+            packed_batches.push_back(batch);
+        } else if let Some(only) = batch.sites.into_iter().next() {
+            let (_, site) = remaining[only.local_idx];
+            single_sch.push_back((only.local_idx, only.orig_idx, site));
+        }
+    }
+    TierWorkPlan {
+        skipped,
+        packed_batches,
+        single_sch,
+        fallbacks,
+    }
 }
 
 fn build_slot_runtimes(
@@ -1386,19 +1637,25 @@ fn run_tier_workers<'s, R: Runner + Sync>(
     ctx: &SharedTierCtx<'_, R>,
     slots: &mut [SlotRuntime],
     remaining: &[(usize, &'s Site)],
+    work_plan: TierWorkPlan<'s>,
 ) -> Vec<(usize, &'s Site)> {
-    let (sch_items, fb_items) = build_partitioned_queues(remaining, &ctx.bundle.plan);
-    let sch_queue = Mutex::new(sch_items);
-    let fb_queue = Mutex::new(fb_items);
     let survivors: Mutex<Vec<(usize, &'s Site)>> = Mutex::new(Vec::new());
+    for (orig_idx, site, outcome) in work_plan.skipped {
+        finish_site_outcome(ctx, orig_idx, site, outcome, &survivors);
+    }
+    let batch_queue = Mutex::new(work_plan.packed_batches);
+    let sch_queue = Mutex::new(work_plan.single_sch);
+    let fb_queue = Mutex::new(work_plan.fallbacks);
 
     std::thread::scope(|scope| {
         for slot in slots.iter_mut() {
+            let batch_ref = &batch_queue;
             let sch_ref = &sch_queue;
             let fb_ref = &fb_queue;
             let surv_ref = &survivors;
             scope.spawn(move || {
-                let track = process_schematized_queue(ctx, slot, sch_ref, surv_ref);
+                let track =
+                    process_schematized_queue(ctx, slot, batch_ref, sch_ref, remaining, surv_ref);
                 // Run canary BEFORE fallback sites recycle the persistent worker thread.
                 verify_canary_and_recheck(ctx, slot, &track, surv_ref);
                 process_fallback_queue(ctx, slot, fb_ref, surv_ref);
@@ -1467,11 +1724,13 @@ fn execute_schemata_tier<'s, R: Runner + Sync>(
 
     let probe_plan = probe_plan_from_schemata(&state.bundle.plan, remaining);
     let router = CoverageRouter::build(Some(&probe_plan), &ready.diagnostics);
+    let work_plan = build_tier_work_plan(remaining, &state.bundle.plan, &router);
+    let effective_work_units = work_plan.effective_work_units();
     let warm_total = 1 + (1..pool.workers.len())
         .filter(|&i| pool.workers[i].is_some())
         .count();
     let effective_workers = choose_effective_workers(
-        remaining.len(),
+        effective_work_units,
         state.args.req.max_workers,
         warm_total,
         ready.seconds,
@@ -1511,7 +1770,7 @@ fn execute_schemata_tier<'s, R: Runner + Sync>(
         done_counter: state.done_counter,
         canary_triggered_isolate: &canary_triggered,
     };
-    let next_remaining = run_tier_workers(&shared_ctx, &mut slots, remaining);
+    let next_remaining = run_tier_workers(&shared_ctx, &mut slots, remaining, work_plan);
     if canary_triggered.load(Ordering::Relaxed) {
         pool.isolate_effective = true;
     }
@@ -2162,7 +2421,7 @@ export async function createVitest(_mode, cli, viteOverrides) {
                 diagnostic: () => ({ duration: 10 }),
                 children: {
                   allTests: () => [
-                    { id: 'ta1', name: 'ta1', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [1] }), result: () => ({ state: 'passed' }) },
+                    { id: 'ta1', name: 'ta1', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [1], __mutInfects: [1] }), result: () => ({ state: 'passed' }) },
                     { id: 'ta2', name: 'ta2', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [] }), result: () => ({ state: 'passed' }) },
                   ],
                 },
@@ -2189,7 +2448,7 @@ export async function createVitest(_mode, cli, viteOverrides) {
               diagnostic: () => ({ duration: 15 }),
               children: {
                 allTests: () => [
-                  { id: 'tb1', name: 'tb1', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [3, 4] }), result: () => ({ state: 'passed' }) },
+                  { id: 'tb1', name: 'tb1', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [3, 4], __mutInfects: [3] }), result: () => ({ state: 'passed' }) },
                 ],
               },
             };
@@ -2385,6 +2644,280 @@ export async function createVitest(_mode, cli, viteOverrides) {
         // File B's disjoint IDs (3 and 4) routed ONLY to b.spec.ts (never a.spec.ts)!
         assert!(batch_runs.contains(r#""active":3,"probing":false,"names":["b.spec.ts"]"#));
         assert!(batch_runs.contains(r#""active":4,"probing":false,"names":["b.spec.ts"]"#));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn schemata_packs_disjoint_mutants_skips_uninfected_and_falls_back_on_batch_error() {
+        let source = "export function f(a: number, b: number, c: number) {\n  return (a > 0) && (b > 0) && (c > 0);\n}\n";
+        let (tmp, src_path) = make_fake_vitest_repo(
+            "schemata_pack",
+            r#"
+import fs from 'node:fs';
+import path from 'node:path';
+export async function createVitest(_mode, cli) {
+  let active = 0;
+  let activeIds = [];
+  let probing = false;
+  const proj = {
+    config: { bail: 1, isolate: cli.isolate !== false },
+    serializedConfig: { bail: 1 },
+    provide(k, v) {
+      if (k === '__mutator_active__') active = v;
+      if (k === '__mutator_active_ids__') activeIds = v;
+      if (k === '__mutator_probing__') probing = v;
+    },
+    createSpecification(moduleId, opts) { return { moduleId, testIds: opts?.testIds || [], project: proj }; },
+    vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } },
+  };
+  const cfg = { root: process.cwd(), bail: 1, isolate: cli.isolate !== false };
+  return {
+    config: cfg,
+    projects: [proj],
+    provide(k, v) {
+      if (k === '__mutator_active__') active = v;
+      if (k === '__mutator_active_ids__') activeIds = v;
+      if (k === '__mutator_probing__') probing = v;
+    },
+    state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+    watcher: { changedTests: new Set(), invalidates: new Set() },
+    async getRelevantTestSpecifications() { return [{ moduleId: 's.spec.ts', project: proj }]; },
+    async runTestSpecifications(specs) {
+      const logLine = JSON.stringify({ active, activeIds, probing, bail: cfg.bail, ids: specs.map((s) => s.testIds || []) });
+      fs.appendFileSync(path.join(process.cwd(), 'runs.log'), logLine + '\n');
+      if (probing) {
+        return {
+          testModules: [{
+            moduleId: 's.spec.ts',
+            ok: () => true,
+            errors: () => [],
+            children: {
+              allTests: () => [
+                { id: 't1', name: 't1', meta: () => ({ __mutHits: [1, 3, 4], __mutInfects: [1] }), result: () => ({ state: 'passed' }) },
+                { id: 't2', name: 't2', meta: () => ({ __mutHits: [2, 3], __mutInfects: [2, 3] }), result: () => ({ state: 'passed' }) },
+                { id: 't3', name: 't3', meta: () => ({ __mutHits: [], __mutInfects: [] }), result: () => ({ state: 'passed' }) },
+              ],
+            },
+          }],
+          unhandledErrors: [],
+        };
+      }
+      if (activeIds.length > 0 && fs.existsSync(path.join(process.cwd(), 'fail-batch'))) {
+        return {
+          testModules: [{
+            moduleId: 's.spec.ts',
+            ok: () => false,
+            errors: () => [new Error('module boom')],
+            children: { allTests: () => [] },
+          }],
+          unhandledErrors: [new Error('module boom')],
+        };
+      }
+      if (activeIds.length > 0) {
+        // Disjoint batch: fail t1 (kills site 1), pass t2 (site 2 survives).
+        return {
+          testModules: [{
+            moduleId: 's.spec.ts',
+            ok: () => false,
+            errors: () => [],
+            children: {
+              allTests: () => [
+                { id: 't1', name: 't1', result: () => ({ state: 'failed', errors: [new Error('k1')] }) },
+                { id: 't2', name: 't2', result: () => ({ state: 'passed' }) },
+              ],
+            },
+          }],
+          unhandledErrors: [],
+        };
+      }
+      const killed = active === 1;
+      return {
+        testModules: [{
+          moduleId: 's.spec.ts',
+          ok: () => !killed,
+          errors: () => [],
+          children: {
+            allTests: () => [
+              { id: 't1', name: 't1', result: () => ({ state: killed ? 'failed' : 'passed', errors: killed ? [new Error('k')] : [] }) },
+            ],
+          },
+        }],
+        unhandledErrors: [],
+      };
+    },
+    async close() {},
+  };
+}
+"#,
+            source,
+        );
+        let all_sites: Vec<Site> = sites_in_file(source, &src_path, &tmp, "src/demo.ts")
+            .into_iter()
+            .filter(|s| s.original == ">" || s.original == "&&")
+            .take(4)
+            .collect();
+        assert_eq!(all_sites.len(), 4);
+
+        let cfg = make_vitest_cfg(vec!["s.spec.ts".into()], FilterSource::Explicit, Some(true));
+        let fallback = Command::Argv(vec!["vitest".into()]);
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(cfg.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let empty_importers = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &tmp,
+            source: &src_path,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: source.as_bytes(),
+            selected: &all_sites,
+            plan: &plan,
+            importers: &empty_importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        };
+
+        // Run 1: Packed disjoint batch (sites 1 & 2 packed into 1 run with bail=0; site 4 skipped via no-infection).
+        let mut pool = None;
+        let mut baselines = BaselineCache::new();
+        let res1 = execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &req,
+                config: &cfg,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: std::slice::from_ref(&cfg),
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        );
+        match res1 {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                assert_eq!(outcomes.get(&all_sites[0].mutation_id).map(String::as_str), Some("killed"));
+                assert_eq!(outcomes.get(&all_sites[1].mutation_id).map(String::as_str), Some("survived"));
+                assert_eq!(outcomes.get(&all_sites[2].mutation_id).map(String::as_str), Some("survived"));
+                assert_eq!(outcomes.get(&all_sites[3].mutation_id).map(String::as_str), Some("survived"));
+            }
+            _ => panic!("expected Completed"),
+        }
+        let runs1 = std::fs::read_to_string(tmp.join("runs.log")).unwrap();
+        let packed_line = runs1.lines().find(|l| l.contains(r#""activeIds":[1,2]"#)).expect("expected packed run");
+        assert!(packed_line.contains(r#""bail":0"#), "packed run must disable bail: {packed_line}");
+        assert!(!runs1.contains(r#""active":4"#) && !runs1.contains(r#""activeIds":[1,2,4]"#), "site 4 must skip in 0ms");
+        // Verify total mutant runs == 2 (one packed batch for 1+2, one single run for 3) — site 4 skipped!
+        let mutant_runs1 = runs1.lines().filter(|l| l.contains(r#""probing":false"#)).count();
+        assert_eq!(mutant_runs1, 2, "expected 1 packed + 1 single run, got:\n{runs1}");
+        drop(pool);
+
+        // Run 2: Module-level error in packed batch falls back cleanly to individual site runs!
+        let _ = std::fs::remove_file(tmp.join("runs.log"));
+        std::fs::write(tmp.join("fail-batch"), "1").unwrap();
+        let mut pool2 = None;
+        let mut baselines2 = BaselineCache::new();
+        let res2 = execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &req,
+                config: &cfg,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool2,
+                tiers: std::slice::from_ref(&cfg),
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines2,
+        );
+        match res2 {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                assert_eq!(outcomes.get(&all_sites[0].mutation_id).map(String::as_str), Some("killed"));
+                assert_eq!(outcomes.get(&all_sites[1].mutation_id).map(String::as_str), Some("survived"));
+            }
+            _ => panic!("expected Completed on fallback"),
+        }
+        let runs2 = std::fs::read_to_string(tmp.join("runs.log")).unwrap();
+        assert!(runs2.contains(r#""active":1,"activeIds":[]"#), "must fall back to individual site 1:\n{runs2}");
+        assert!(runs2.contains(r#""active":2,"activeIds":[]"#), "must fall back to individual site 2:\n{runs2}");
+        drop(pool2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prepare_bundle_enables_multi_file_batching_for_import_graph() {
+        let src_a = "export function a(x: number) { return x > 0; }\n";
+        let src_b = "export function b(y: number) { return y > 0; }\n";
+        let tmp = std::env::temp_dir().join(format!("schemata_ig_batch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        let path_a = tmp.join("src/a.ts");
+        let path_b = tmp.join("src/b.ts");
+        std::fs::write(&path_a, src_a).unwrap();
+        std::fs::write(&path_b, src_b).unwrap();
+        let sites_a = sites_in_file(src_a, &path_a, &tmp, "src/a.ts");
+        let sites_b = sites_in_file(src_b, &path_b, &tmp, "src/b.ts");
+        let batch_targets = vec![
+            BatchProbeTarget {
+                rel: "src/a.ts".into(),
+                original: src_a.as_bytes().to_vec(),
+                language: "typescript",
+                selected: sites_a.clone(),
+            },
+            BatchProbeTarget {
+                rel: "src/b.ts".into(),
+                original: src_b.as_bytes().to_vec(),
+                language: "typescript",
+                selected: sites_b.clone(),
+            },
+        ];
+        let tier0 = make_vitest_cfg(vec!["shared.spec.ts".into()], FilterSource::ImportGraph, Some(true));
+        let fallback = Command::Argv(vec!["vitest".into()]);
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(tier0.clone()),
+            fallback,
+            unfiltered_fallback: Command::Argv(vec!["vitest".into()]),
+            cwd: tmp.clone(),
+        };
+        let empty = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &tmp,
+            source: &path_a,
+            file_key: "src/a.ts",
+            language: "typescript",
+            original: src_a.as_bytes(),
+            selected: &sites_a,
+            plan: &plan,
+            importers: &empty,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        };
+        let pool_key = SchemataPoolKey {
+            base: PoolKey::from_config(&resolve_path(&tmp), &tmp, &tier0),
+            force_isolate: true,
+        };
+        let pool = ReusableSchemataPool::create(&resolve_path(&tmp), pool_key).unwrap();
+        let Ok((bundle, _)) = prepare_bundle(&req, &pool, &tier0, &tmp, &batch_targets) else {
+            panic!("expected multi-file ImportGraph bundle");
+        };
+        assert_eq!(bundle.file_specs.len(), 2, "ImportGraph must compile multi-file batch bundle");
+        assert!(bundle.batch_plans.is_some());
+        drop(pool);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -44,7 +44,7 @@ import {
   toRelPosix,
   trimTail,
 } from '../src/vitest_driver.mjs';
-import { invalidateMockImporters, runStateGuardStep } from '../src/vitest_schemata.mjs';
+import { invalidateMockImporters, provideActiveMutant, runStateGuardStep, syncActiveMutantGlobal } from '../src/vitest_schemata.mjs';
 
 function captureIpc() {
   const lines = [];
@@ -1310,6 +1310,122 @@ test('Schemata mode reports driver_error, supports filter-only set_schemata_file
   assert.equal(byId.get(105).kind, 'driver_error');
   assert.ok(byId.get(105).error.includes('worker_ipc_disconnected'));
   assert.equal(byId.get(106).kind, 'ready');
+
+  setIpcWriter();
+  resetDriverState();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection diagnostics work cleanly', async () => {
+  const rt = {
+    __vitest_worker__: {
+      providedContext: {
+        __mutator_active__: 0,
+        __mutator_active_ids__: [2, 5],
+        __mutator_probing__: true,
+      },
+    },
+    __MUTATOR_HIT__: () => {},
+    __MUTATOR_INFECT__: () => {},
+  };
+  syncActiveMutantGlobal(rt);
+  assert.ok(rt.__MUTATOR_ACTIVE_SET__ instanceof Set);
+  assert.deepEqual(Array.from(rt.__MUTATOR_ACTIVE_SET__), [2, 5]);
+  assert.equal(typeof rt.__MUTATOR_INFECT__, 'function');
+
+  rt.__vitest_worker__.providedContext = {
+    __mutator_active__: 3,
+    __mutator_active_ids__: [],
+    __mutator_probing__: false,
+  };
+  syncActiveMutantGlobal(rt);
+  assert.equal(rt.__MUTATOR_ACTIVE__, 3);
+  assert.equal(rt.__MUTATOR_ACTIVE_SET__, undefined);
+  assert.equal(rt.__MUTATOR_HIT__, undefined);
+  assert.equal(rt.__MUTATOR_INFECT__, undefined);
+
+  const provided = [];
+  const fakeV = {
+    provide(k, v) { provided.push([k, v]); },
+    projects: [],
+  };
+  provideActiveMutant(fakeV, 0, false, [4, 7]);
+  assert.deepEqual(Array.from(globalThis.__MUTATOR_ACTIVE_SET__), [4, 7]);
+  assert.deepEqual(provided.find(([k]) => k === '__mutator_active_ids__')[1], [4, 7]);
+  provideActiveMutant(fakeV, 0, false, []);
+  assert.equal(globalThis.__MUTATOR_ACTIVE_SET__, undefined);
+
+  const modDiag = extractSpecDiagnostics([
+    {
+      moduleId: path.resolve('a.spec.ts'),
+      diagnostic: () => ({ duration: 10 }),
+      children: {
+        allTests: () => [
+          {
+            id: 't1',
+            name: 't1',
+            meta: () => ({ __mutHits: [1, 2], __mutInfects: [1], __mutModuleHits: [9], __mutModuleInfects: [9] }),
+            diagnostic: () => ({ duration: 5 }),
+          },
+        ],
+      },
+    },
+  ], path.resolve('.'));
+  assert.deepEqual(modDiag[0].moduleInfects, [9]);
+  assert.deepEqual(modDiag[0].tests[0].infects, [1]);
+
+  resetDriverState();
+  const readReplies = captureIpc();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_bail_'));
+  fs.writeFileSync(path.join(tmp, 'package.json'), '{"name":"bail-test","type":"module"}');
+  const vDir = path.join(tmp, 'node_modules', 'vitest');
+  fs.mkdirSync(vDir, { recursive: true });
+  fs.writeFileSync(path.join(vDir, 'package.json'), '{"name":"vitest","type":"module","exports":{"./node":"./index.mjs"}}');
+  fs.writeFileSync(
+    path.join(vDir, 'index.mjs'),
+    `export const seen = { bails: [] };
+     export async function createVitest() {
+       const cfg = { root: process.cwd(), bail: 1 };
+       const proj = { config: { bail: 1 }, serializedConfig: { bail: 1 }, provide() {}, vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } } };
+       return {
+         config: cfg,
+         projects: [proj],
+         provide() {},
+         state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+         watcher: { changedTests: new Set(), invalidates: new Set() },
+         async getRelevantTestSpecifications() { return [{ moduleId: 'a.spec.ts', project: proj }, { moduleId: 'b.spec.ts', project: proj }]; },
+         async runTestSpecifications() {
+           seen.bails.push([cfg.bail, proj.config.bail, proj.serializedConfig.bail]);
+           return {
+             testModules: [
+               { moduleId: 'a.spec.ts', ok: () => false, errors: () => [], children: { allTests: () => [{ id: 'ta1', name: 'ta1', result: () => ({ state: 'failed', errors: [new Error('fa')] }) }] } },
+               { moduleId: 'b.spec.ts', ok: () => false, errors: () => [], children: { allTests: () => [{ id: 'tb1', name: 'tb1', result: () => ({ state: 'failed', errors: [new Error('fb')] }) }] } },
+             ],
+             unhandledErrors: [],
+           };
+         },
+         async close() {},
+       };
+     }`,
+  );
+  const vMod = await import(`file:///${path.join(vDir, 'index.mjs').replace(/\\/g, '/')}`);
+  await handleInit({
+    id: 200,
+    cwd: tmp,
+    filters: ['a.spec.ts', 'b.spec.ts'],
+    schemata: {
+      isolate: true,
+      files: [{ targetFileRel: 'src/a.ts', targetFileAbs: path.join(tmp, 'src', 'a.ts'), schemataSource: 'export const x = 1;' }],
+    },
+  });
+  await handleRun({ id: 201, activeMutantIds: [1, 2], disableBail: true });
+  await handleRun({ id: 202, activeMutantId: 1 });
+
+  assert.deepEqual(vMod.seen.bails[0], [0, 0, 0], 'disableBail must set bail=0 on vitest and projects');
+  assert.deepEqual(vMod.seen.bails[1], [1, 1, 1], 'bail must restore to 1 after run');
+  const byId = new Map(readReplies().map((r) => [r.id, r]));
+  assert.deepEqual(byId.get(201).failingTestIds, ['ta1', 'tb1']);
+  assert.deepEqual(byId.get(201).failingSpecRels, ['a.spec.ts', 'b.spec.ts']);
 
   setIpcWriter();
   resetDriverState();

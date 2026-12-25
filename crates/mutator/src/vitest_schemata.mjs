@@ -217,13 +217,25 @@ export function cleanLeakedGlobals(rt, snap) {
 
 export function syncActiveMutantGlobal(rt) {
   const ws = rt.__vitest_worker__;
-  if (ws && ws.providedContext && ws.providedContext.__mutator_active__ !== undefined) {
-    rt.__MUTATOR_ACTIVE__ = ws.providedContext.__mutator_active__;
+  const pc = ws && ws.providedContext;
+  if (pc && pc.__mutator_active__ !== undefined) {
+    rt.__MUTATOR_ACTIVE__ = pc.__mutator_active__;
   } else if (rt.__MUTATOR_ACTIVE__ === undefined) {
     rt.__MUTATOR_ACTIVE__ = 0;
   }
-  if (!ws || !ws.providedContext || ws.providedContext.__mutator_probing__ !== true) {
+  const rawIds = pc ? pc.__mutator_active_ids__ : undefined;
+  if (Array.isArray(rawIds) && rawIds.length > 0) {
+    rt.__MUTATOR_ACTIVE_SET__ = new Set(rawIds);
+  } else if (rawIds instanceof Set && rawIds.size > 0) {
+    rt.__MUTATOR_ACTIVE_SET__ = rawIds;
+  } else if (rawIds && typeof rawIds === 'object' && Object.keys(rawIds).length > 0) {
+    rt.__MUTATOR_ACTIVE_SET__ = rawIds;
+  } else {
+    rt.__MUTATOR_ACTIVE_SET__ = undefined;
+  }
+  if (!pc || pc.__mutator_probing__ !== true) {
     rt.__MUTATOR_HIT__ = undefined;
+    rt.__MUTATOR_INFECT__ = undefined;
   }
 }
 
@@ -762,17 +774,21 @@ export function applySchemataPostInit(instance, state, customPoolRunner) {
   }
 }
 
-export function provideActiveMutant(vitestInstance, activeId, probing = false) {
+export function provideActiveMutant(vitestInstance, activeId, probing = false, activeIds = null) {
   const value = typeof activeId === 'number' ? activeId : 0;
   const isProbing = Boolean(probing);
+  const ids = Array.isArray(activeIds) ? activeIds.filter((n) => typeof n === 'number' && n > 0) : [];
   globalThis.__MUTATOR_ACTIVE__ = value;
+  globalThis.__MUTATOR_ACTIVE_SET__ = ids.length > 0 ? new Set(ids) : undefined;
   if (typeof vitestInstance.provide === 'function') {
     vitestInstance.provide('__mutator_active__', value);
+    vitestInstance.provide('__mutator_active_ids__', ids);
     vitestInstance.provide('__mutator_probing__', isProbing);
   }
   for (const project of vitestInstance.projects || []) {
     if (project && typeof project.provide === 'function') {
       project.provide('__mutator_active__', value);
+      project.provide('__mutator_active_ids__', ids);
       project.provide('__mutator_probing__', isProbing);
     }
   }
@@ -811,7 +827,9 @@ export async function prepareSchemataRun({ vitest, state, poolCtrl, msg, cwd, re
   const hasFallback = typeof msg.fallbackSource === 'string';
   const invalidated = transitionFallbackEntries(state, msg, cwd, hasFallback);
   const probing = Boolean(msg.probeSetupFile || msg.probing);
-  provideActiveMutant(vitest, hasFallback ? 0 : (msg.activeMutantId ?? 0), probing);
+  const activeIds = hasFallback || !Array.isArray(msg.activeMutantIds) ? [] : msg.activeMutantIds;
+  const activeId = hasFallback || activeIds.length > 0 ? 0 : (msg.activeMutantId ?? 0);
+  provideActiveMutant(vitest, activeId, probing, activeIds);
 
   if (invalidated.length === 0) {
     clearStateFn(vitest.state);

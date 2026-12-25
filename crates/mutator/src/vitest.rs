@@ -131,6 +131,8 @@ pub(crate) struct TestCaseDiag {
     pub duration_ms: f64,
     #[serde(default)]
     pub hits: Vec<usize>,
+    #[serde(default)]
+    pub infects: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -144,6 +146,8 @@ pub(crate) struct SpecDiag {
     pub has_concurrent: bool,
     #[serde(default)]
     pub module_hits: Vec<usize>,
+    #[serde(default)]
+    pub module_infects: Vec<usize>,
     #[serde(default)]
     pub tests: Vec<TestCaseDiag>,
 }
@@ -170,9 +174,12 @@ pub(crate) enum VitestRunOutcome {
         seconds: f64,
         failed_tests: usize,
         total_tests: usize,
+        unhandled_errors: usize,
         dirty: bool,
         output_tail: String,
         failing_spec_rel: Option<String>,
+        failing_test_ids: Vec<String>,
+        failing_spec_rels: Vec<String>,
         spec_diagnostics: Vec<SpecDiag>,
     },
     TimedOut {
@@ -1167,6 +1174,10 @@ struct RunRequest<'a> {
     route_specs: Option<&'a [RouteSpec]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_mutant_id: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_mutant_ids: Vec<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    disable_bail: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback_source: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1194,11 +1205,17 @@ struct DriverReply {
     #[serde(default)]
     total_tests: usize,
     #[serde(default)]
+    unhandled_errors: usize,
+    #[serde(default)]
     seconds: f64,
     #[serde(default)]
     output_tail: String,
     #[serde(default)]
     failing_spec_rel: Option<String>,
+    #[serde(default)]
+    failing_test_ids: Vec<String>,
+    #[serde(default)]
+    failing_spec_rels: Vec<String>,
     #[serde(default)]
     spec_diagnostics: Vec<SpecDiag>,
 }
@@ -1266,6 +1283,8 @@ struct RunOnceArgs<'a> {
     sort_shortest_first: bool,
     route_specs: Option<&'a [RouteSpec]>,
     active_mutant_id: Option<usize>,
+    active_mutant_ids: &'a [usize],
+    disable_bail: bool,
     fallback_source: Option<&'a str>,
     fallback_file_rel: Option<&'a str>,
     fallback_file_abs: Option<&'a str>,
@@ -1617,6 +1636,22 @@ impl VitestWorker {
         })
     }
 
+    pub(crate) fn run_schemata_batch_routed(
+        &mut self,
+        active_mutant_ids: &[usize],
+        timeout: f64,
+        route_specs: &[RouteSpec],
+    ) -> Result<VitestRunOutcome, VitestDriverError> {
+        self.run_once(RunOnceArgs {
+            timeout: Some(timeout),
+            route_specs: Some(route_specs),
+            active_mutant_id: Some(0),
+            active_mutant_ids,
+            disable_bail: true,
+            ..RunOnceArgs::default()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn run_mutant(
         &mut self,
@@ -1673,6 +1708,8 @@ impl VitestWorker {
             sort_shortest_first: args.sort_shortest_first,
             route_specs: args.route_specs,
             active_mutant_id: args.active_mutant_id,
+            active_mutant_ids: args.active_mutant_ids.to_vec(),
+            disable_bail: args.disable_bail,
             fallback_source: args.fallback_source,
             fallback_file_rel: args.fallback_file_rel,
             fallback_file_abs: args.fallback_file_abs,
@@ -1689,9 +1726,12 @@ impl VitestWorker {
                 seconds: reply.seconds.max(0.0),
                 failed_tests: reply.failed_tests,
                 total_tests: reply.total_tests,
+                unhandled_errors: reply.unhandled_errors,
                 dirty: reply.dirty,
                 output_tail: non_empty_or(reply.output_tail, || self.tail.snapshot_tail(4096)),
                 failing_spec_rel: reply.failing_spec_rel,
+                failing_test_ids: reply.failing_test_ids,
+                failing_spec_rels: reply.failing_spec_rels,
                 spec_diagnostics: reply.spec_diagnostics,
             }),
             Ok(Some(reply)) => Err(VitestDriverError::ProtocolError {

@@ -42,24 +42,28 @@ const EAGER_CALLBACK_METHODS: &[&str] = &[
 /// so source line numbers above are never shifted.
 pub const SCHEMATA_RUNTIME_HELPERS: &str = concat!(
     "\n;function __mut_id(){const w=globalThis.__vitest_worker__;return w&&w.providedContext&&w.providedContext.__mutator_active__!==void 0?w.providedContext.__mutator_active__:(globalThis.__MUTATOR_ACTIVE__??0);}",
-    "function __mut_hit(i){const h=globalThis.__MUTATOR_HIT__;if(h)h(i);return __mut_id()===i;}",
-    "function __mut_not(i,v){return __mut_hit(i)?v:!v;}",
-    "function __mut_neg(i,v){return __mut_hit(i)?v:-v;}",
-    "function __mut_and(i,l,r){return __mut_hit(i)?(l||r()):(l&&r());}",
-    "function __mut_or(i,l,r){return __mut_hit(i)?(l&&r()):(l||r());}",
-    "function __mut_nul(i,l,r){return __mut_hit(i)?(l||r()):(l??r());}",
-    "function __mut_add(i,l,r){return __mut_hit(i)?l-r:l+r;}",
-    "function __mut_sub(i,l,r){return __mut_hit(i)?l+r:l-r;}",
-    "function __mut_mul(i,l,r){return __mut_hit(i)?l/r:l*r;}",
-    "function __mut_div(i,l,r){return __mut_hit(i)?l*r:l/r;}",
-    "function __mut_gt(i,l,r){return __mut_hit(i)?l>=r:l>r;}",
-    "function __mut_gte(i,l,r){return __mut_hit(i)?l>r:l>=r;}",
-    "function __mut_lt(i,l,r){return __mut_hit(i)?l<=r:l<r;}",
-    "function __mut_lte(i,l,r){return __mut_hit(i)?l<r:l<=r;}",
-    "function __mut_eq(i,l,r){return __mut_hit(i)?l!=r:l==r;}",
-    "function __mut_neq(i,l,r){return __mut_hit(i)?l==r:l!=r;}",
-    "function __mut_seq(i,l,r){return __mut_hit(i)?l!==r:l===r;}",
-    "function __mut_sneq(i,l,r){return __mut_hit(i)?l===r:l!==r;}\n",
+    "function __mut_on(i){if(__mut_id()===i)return true;const s=globalThis.__MUTATOR_ACTIVE_SET__;return !!s&&(s.has?s.has(i):!!s[i]);}",
+    "function __mut_hit(i){const h=globalThis.__MUTATOR_HIT__;if(h)h(i);return __mut_on(i);}",
+    "function __mut_prim(v){return v===null||(typeof v!=='object'&&typeof v!=='function');}",
+    "function __mut_inf(i){const f=globalThis.__MUTATOR_INFECT__;if(f)f(i);}",
+    "function __mut_bin(i,l,r,o,m){const a=__mut_hit(i),v=a?m(l,r):o(l,r);if(!a){const f=globalThis.__MUTATOR_INFECT__;if(f){let d=true;if(__mut_prim(l)&&__mut_prim(r)){try{d=!Object.is(v,m(l,r));}catch{d=true;}}if(d)f(i);}}return v;}",
+    "function __mut_not(i,v){const a=__mut_hit(i);if(!a)__mut_inf(i);return a?v:!v;}",
+    "function __mut_neg(i,v){const a=__mut_hit(i);if(a)return v;const o=-v;const f=globalThis.__MUTATOR_INFECT__;if(f&&(!__mut_prim(v)||!Object.is(o,v)))f(i);return o;}",
+    "function __mut_and(i,l,r){const a=__mut_hit(i);if(!a)__mut_inf(i);return a?(l||r()):(l&&r());}",
+    "function __mut_or(i,l,r){const a=__mut_hit(i);if(!a)__mut_inf(i);return a?(l&&r()):(l||r());}",
+    "function __mut_nul(i,l,r){const a=__mut_hit(i);if(!a&&l!==null&&l!==undefined&&!l)__mut_inf(i);return a?(l||r()):(l??r());}",
+    "function __mut_add(i,l,r){return __mut_bin(i,l,r,(x,y)=>x+y,(x,y)=>x-y);}",
+    "function __mut_sub(i,l,r){return __mut_bin(i,l,r,(x,y)=>x-y,(x,y)=>x+y);}",
+    "function __mut_mul(i,l,r){return __mut_bin(i,l,r,(x,y)=>x*y,(x,y)=>x/y);}",
+    "function __mut_div(i,l,r){return __mut_bin(i,l,r,(x,y)=>x/y,(x,y)=>x*y);}",
+    "function __mut_gt(i,l,r){return __mut_bin(i,l,r,(x,y)=>x>y,(x,y)=>x>=y);}",
+    "function __mut_gte(i,l,r){return __mut_bin(i,l,r,(x,y)=>x>=y,(x,y)=>x>y);}",
+    "function __mut_lt(i,l,r){return __mut_bin(i,l,r,(x,y)=>x<y,(x,y)=>x<=y);}",
+    "function __mut_lte(i,l,r){return __mut_bin(i,l,r,(x,y)=>x<=y,(x,y)=>x<y);}",
+    "function __mut_eq(i,l,r){return __mut_bin(i,l,r,(x,y)=>x==y,(x,y)=>x!=y);}",
+    "function __mut_neq(i,l,r){return __mut_bin(i,l,r,(x,y)=>x!=y,(x,y)=>x==y);}",
+    "function __mut_seq(i,l,r){const a=__mut_hit(i);if(!a)__mut_inf(i);return a?l!==r:l===r;}",
+    "function __mut_sneq(i,l,r){const a=__mut_hit(i);if(!a)__mut_inf(i);return a?l===r:l!==r;}\n",
 );
 
 /// True when the Mutant Schemata compiler supports `language`.
@@ -81,6 +85,8 @@ pub struct SchemataSitePlan {
     pub site_index: usize,
     pub mutation_id: String,
     pub mode: SchemataSiteMode,
+    #[serde(default)]
+    pub infection_sound: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -380,6 +386,7 @@ struct RewriteCtx<'a> {
     fallback_reasons: HashMap<usize, String>,
     sorted_spans: Vec<(usize, usize, usize)>,
     used_ids: HashSet<usize>,
+    sound_ids: HashSet<usize>,
 }
 
 impl<'a> RewriteCtx<'a> {
@@ -404,6 +411,7 @@ impl<'a> RewriteCtx<'a> {
             fallback_reasons,
             sorted_spans: Vec::new(),
             used_ids: HashSet::new(),
+            sound_ids: HashSet::new(),
         };
         ctx.rebuild_sorted_spans();
         ctx
@@ -706,6 +714,7 @@ impl<'a> RewriteCtx<'a> {
         let entry = self.active_site_at(op).cloned()?;
         let helper = unary_helper_for(entry.site.original.as_str())?;
         self.used_ids.insert(entry.id);
+        self.sound_ids.insert(entry.id);
         let arg = self.rewrite_node(arg_node);
         Some(format!("{helper}({},({arg}))", entry.id))
     }
@@ -722,6 +731,7 @@ impl<'a> RewriteCtx<'a> {
         let mut_str = entry.site.mutant.as_str();
         if let Some(helper) = non_short_circuit_helper(orig, mut_str) {
             self.used_ids.insert(entry.id);
+            self.sound_ids.insert(entry.id);
             let left = self.rewrite_node(left_node);
             let right = self.rewrite_node(right_node);
             return Some(format!("{helper}({},({left}),({right}))", entry.id));
@@ -736,6 +746,7 @@ impl<'a> RewriteCtx<'a> {
                 entry.id
             ));
         }
+        self.sound_ids.insert(entry.id);
         Some(format!("{helper}({},({left}),()=>({right}))", entry.id))
     }
 
@@ -786,6 +797,7 @@ fn finalize_plan(
                 site_index: id,
                 mutation_id: site.mutation_id.clone(),
                 mode: SchemataSiteMode::Schematized,
+                infection_sound: ctx.sound_ids.contains(&id),
                 reason: None,
             });
         } else {
@@ -799,6 +811,7 @@ fn finalize_plan(
                 site_index: id,
                 mutation_id: site.mutation_id.clone(),
                 mode: SchemataSiteMode::FallbackInMemory,
+                infection_sound: false,
                 reason: Some(reason),
             });
         }
@@ -1291,5 +1304,114 @@ console.log('HIT_OK:' + hits.join(','));
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("HIT_OK:"));
+    }
+
+    #[test]
+    fn infection_helpers_short_circuit_primitives_avoid_double_eval_and_support_active_set() {
+        let source = r#"
+export function gtCheck(a, b) { return a > b; }
+export function nulCheck(l, mkR) { return l ?? mkR(); }
+export function negCheck(v) { return -v; }
+export function addCheck(a, b) { return a + b; }
+export function seqCheck(a, b) { return a === b; }
+export const litFlag = () => true;
+"#;
+        let path = Path::new("src/infect.js");
+        let root = Path::new(".");
+        let sites = sites_in_file(source, path, root, "src/infect.js");
+        let plan = compile_schemata(source, "javascript", "src/infect.js", &sites).unwrap();
+
+        let id_for = |orig: &str| {
+            sites
+                .iter()
+                .zip(&plan.site_plans)
+                .find(|(s, _)| s.original == orig)
+                .map(|(_, sp)| (sp.site_index, sp.infection_sound))
+                .unwrap_or_else(|| panic!("missing site for {orig}"))
+        };
+        let (gt_id, gt_sound) = id_for(">");
+        let (nul_id, nul_sound) = id_for("??");
+        let (neg_id, neg_sound) = id_for("-");
+        let (add_id, add_sound) = id_for("+");
+        let (seq_id, seq_sound) = id_for("===");
+        let (_lit_id, lit_sound) = id_for("true");
+        assert!(gt_sound && nul_sound && neg_sound && add_sound && seq_sound);
+        assert!(!lit_sound, "literal rewrite must NOT be marked infection_sound");
+
+        let tmp = std::env::temp_dir().join(format!("schemata_inf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mod_path = tmp.join("infect.mjs");
+        std::fs::write(&mod_path, &plan.transformed_source).unwrap();
+        let harness = format!(
+            r#"
+import {{ pathToFileURL }} from 'node:url';
+const m = await import(pathToFileURL({:?}).href);
+const inf = new Set();
+globalThis.__MUTATOR_ACTIVE__ = 0;
+globalThis.__MUTATOR_INFECT__ = (id) => inf.add(id);
+
+// Pure primitive > -> >=: 5 > 3 is identical; 5 > 5 infects; NaN > 5 identical.
+if (m.gtCheck(5, 3) !== true || inf.has({gt_id})) throw new Error('gt 5>3 should not infect');
+if (m.gtCheck(NaN, 5) !== false || inf.has({gt_id})) throw new Error('gt NaN should not infect');
+if (m.gtCheck(5, 5) !== false || !inf.has({gt_id})) throw new Error('gt 5>5 must infect');
+inf.clear();
+
+// Object with side-effect valueOf: called ONLY ONCE and conservatively infected!
+let calls = 0;
+const box = {{ valueOf() {{ calls += 1; return 10; }} }};
+if (m.gtCheck(box, 3) !== true) throw new Error('box gt failed');
+if (calls !== 1) throw new Error('gt double-evaluated valueOf: ' + calls);
+if (!inf.has({gt_id})) throw new Error('box gt must conservatively infect');
+inf.clear();
+
+calls = 0;
+if (m.addCheck(box, 1) !== 11 || calls !== 1 || !inf.has({add_id})) throw new Error('box add failed');
+inf.clear();
+calls = 0;
+if (m.negCheck(box) !== -10 || calls !== 1 || !inf.has({neg_id})) throw new Error('box neg failed');
+inf.clear();
+
+// Unary neg on NaN does not infect; on 0 infects (-0 vs 0).
+if (!Number.isNaN(m.negCheck(NaN)) || inf.has({neg_id})) throw new Error('neg NaN should not infect');
+if (!Object.is(m.negCheck(0), -0) || !inf.has({neg_id})) throw new Error('neg 0 must infect');
+inf.clear();
+
+// ?? -> ||: null/undefined/truthy never infect & r() called at most once; falsy infects!
+let rCalls = 0;
+const mkR = () => {{ rCalls += 1; return 'fallback'; }};
+if (m.nulCheck(null, mkR) !== 'fallback' || rCalls !== 1 || inf.has({nul_id})) throw new Error('nul null failed');
+rCalls = 0;
+if (m.nulCheck(undefined, mkR) !== 'fallback' || rCalls !== 1 || inf.has({nul_id})) throw new Error('nul undef failed');
+rCalls = 0;
+if (m.nulCheck('ok', mkR) !== 'ok' || rCalls !== 0 || inf.has({nul_id})) throw new Error('nul truthy failed');
+rCalls = 0;
+if (m.nulCheck(0, mkR) !== 0 || rCalls !== 0 || !inf.has({nul_id})) throw new Error('nul falsy must infect');
+inf.clear();
+
+// Conservative === always infects on hit.
+if (m.seqCheck(1, 2) !== false || !inf.has({seq_id})) throw new Error('seq must infect');
+
+// __MUTATOR_ACTIVE_SET__ activates multiple disjoint sites simultaneously!
+globalThis.__MUTATOR_INFECT__ = undefined;
+globalThis.__MUTATOR_ACTIVE_SET__ = new Set([{gt_id}, {nul_id}]);
+if (m.gtCheck(5, 5) !== true) throw new Error('active set gt failed');
+if (m.nulCheck(0, () => 'alt') !== 'alt') throw new Error('active set nul failed');
+if (m.addCheck(2, 3) !== 5) throw new Error('inactive add must stay original');
+globalThis.__MUTATOR_ACTIVE_SET__ = undefined;
+console.log('INFECT_OK');
+"#,
+            mod_path.to_string_lossy().replace('\\', "/")
+        );
+        let run_path = tmp.join("run.mjs");
+        std::fs::write(&run_path, harness).unwrap();
+        let out = Command::new("node").arg(&run_path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "node infect check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("INFECT_OK"));
     }
 }

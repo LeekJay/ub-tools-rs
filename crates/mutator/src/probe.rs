@@ -18,6 +18,8 @@ pub struct ProbePlan {
     pub instrumented: Vec<u8>,
     /// For each selected site index `i`, the probe ID that covers it (`None` = unprobed, must run all specs).
     pub site_probe_ids: Vec<Option<usize>>,
+    /// For each selected site index `i`, whether baseline infection probing is sound (true only for wrapped schemata operators).
+    pub site_infection_sound: Vec<bool>,
     /// Number of unique probe points injected.
     pub probe_count: usize,
 }
@@ -339,9 +341,11 @@ pub fn instrument_source_for_probes_with_offset(
         return None;
     }
     let instrumented = apply_probe_edits(original, &ordered_hosts);
+    let site_infection_sound = vec![false; site_probe_ids.len()];
     Some(ProbePlan {
         instrumented,
         site_probe_ids,
+        site_infection_sound,
         probe_count: ordered_hosts.len(),
     })
 }
@@ -362,7 +366,9 @@ pub const PROBE_SETUP_SCRIPT: &str = r#"import { beforeEach, afterEach, onTestFi
 
 const g = globalThis;
 const moduleHits = new Set();
+const moduleInfects = new Set();
 let testHits = null;
+let testInfects = null;
 
 g.__MUTATOR_HIT__ = (id) => {
   if (testHits !== null) {
@@ -372,19 +378,32 @@ g.__MUTATOR_HIT__ = (id) => {
   }
 };
 
+g.__MUTATOR_INFECT__ = (id) => {
+  if (testInfects !== null) {
+    testInfects.add(id);
+  } else {
+    moduleInfects.add(id);
+  }
+};
+
+function mergeMetaIds(meta, key, set) {
+  if (!set || set.size === 0) return;
+  const prev = Array.isArray(meta[key]) ? meta[key] : [];
+  const merged = new Set(prev);
+  for (const id of set) merged.add(id);
+  meta[key] = Array.from(merged);
+}
+
 function flushHits(ctx) {
   const hits = testHits;
+  const infects = testInfects;
   testHits = null;
+  testInfects = null;
   if (ctx && ctx.task && ctx.task.meta) {
-    if (hits && hits.size > 0) {
-      const prev = Array.isArray(ctx.task.meta.__mutHits) ? ctx.task.meta.__mutHits : [];
-      const merged = new Set(prev);
-      for (const id of hits) merged.add(id);
-      ctx.task.meta.__mutHits = Array.from(merged);
-    }
-    if (moduleHits.size > 0) {
-      ctx.task.meta.__mutModuleHits = Array.from(moduleHits);
-    }
+    mergeMetaIds(ctx.task.meta, '__mutHits', hits);
+    mergeMetaIds(ctx.task.meta, '__mutInfects', infects);
+    mergeMetaIds(ctx.task.meta, '__mutModuleHits', moduleHits);
+    mergeMetaIds(ctx.task.meta, '__mutModuleInfects', moduleInfects);
   }
 }
 
@@ -392,6 +411,7 @@ let hasOnTestFinished = typeof onTestFinished === 'function';
 
 beforeEach((ctx) => {
   testHits = new Set();
+  testInfects = new Set();
   if (hasOnTestFinished) {
     onTestFinished((finishedCtx) => flushHits(finishedCtx || ctx));
   }
@@ -399,7 +419,7 @@ beforeEach((ctx) => {
 
 if (!hasOnTestFinished) {
   afterEach((ctx) => {
-    if (testHits !== null) {
+    if (testHits !== null || testInfects !== null) {
       flushHits(ctx);
     }
   });
