@@ -897,6 +897,48 @@ struct PreparedKillerState {
     tree_fp: Option<String>,
 }
 
+struct KillerRecordCtx<'a> {
+    loaded: &'a MutableSource,
+    digests: &'a HashMap<(String, String), String>,
+    remaining: &'a [Site],
+    outcomes: &'a HashMap<String, String>,
+    killers: &'a HashMap<String, String>,
+}
+
+fn record_killer_cache_results<E: EngineProvider>(
+    killer_cache: Option<&mut KillerCache>,
+    killer_state: Option<PreparedKillerState>,
+    rctx: &KillerRecordCtx<'_>,
+    provider: &E,
+) {
+    let (Some(cache), Some(mut state)) = (killer_cache, killer_state) else {
+        return;
+    };
+    if state.tree_fp.is_none()
+        && KillerCache::needs_tree_fp_for_record(
+            &rctx.loaded.root,
+            rctx.remaining,
+            rctx.outcomes,
+            rctx.killers,
+        )
+    {
+        state.tree_fp = cache.current_tree_fingerprint(
+            &rctx.loaded.root,
+            &rctx.loaded.path,
+            &rctx.loaded.source,
+            provider,
+        );
+    }
+    let kctx = KillContext {
+        file_key: &rctx.loaded.file_key,
+        runner_fp: &state.runner_fp,
+        digests: rctx.digests,
+        test_tree_fp: state.tree_fp.as_deref(),
+        killers: Some(rctx.killers),
+    };
+    cache.record_kills(&rctx.loaded.root, &kctx, rctx.remaining, rctx.outcomes);
+}
+
 fn apply_killer_cache<E: EngineProvider>(
     loaded: &MutableSource,
     opts: &MutateOptions<'_>,
@@ -918,7 +960,10 @@ fn apply_killer_cache<E: EngineProvider>(
         xcode_scheme: opts.xcode_scheme,
         xcode_destination: opts.xcode_destination,
     });
-    let tree_fp = cache.current_tree_fingerprint(&loaded.root, &loaded.path, &loaded.source, provider);
+    let tree_fp = cache
+        .file_needs_tree_fingerprint(&loaded.file_key)
+        .then(|| cache.current_tree_fingerprint(&loaded.root, &loaded.path, &loaded.source, provider))
+        .flatten();
     let kctx = KillContext {
         file_key: &loaded.file_key,
         runner_fp: &runner_fp,
@@ -1013,16 +1058,18 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         Ok(paths) => paths,
         Err(early) => return *early,
     };
-    if let (Some(cache), Some(state)) = (killer_cache, killer_state) {
-        let kctx = KillContext {
-            file_key: &loaded.file_key,
-            runner_fp: &state.runner_fp,
+    record_killer_cache_results(
+        killer_cache,
+        killer_state,
+        &KillerRecordCtx {
+            loaded: &loaded,
             digests: &digests,
-            test_tree_fp: state.tree_fp.as_deref(),
-            killers: Some(&killers),
-        };
-        cache.record_kills(&loaded.root, &kctx, &remaining, &outcomes);
-    }
+            remaining: &remaining,
+            outcomes: &outcomes,
+            killers: &killers,
+        },
+        provider,
+    );
     restore_if_dirty(&loaded.path, &loaded.original);
 
     RunResult {

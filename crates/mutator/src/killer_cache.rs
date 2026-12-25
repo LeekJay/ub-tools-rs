@@ -175,7 +175,7 @@ fn visit_test_entry(
     let name = entry.file_name();
     let name_str = name.to_string_lossy();
     if file_type.is_dir() {
-        if ctx.skip_dirs.contains(name_str.as_ref()) {
+        if ctx.skip_dirs.contains(name_str.as_ref()) || name_str.starts_with('.') {
             return true;
         }
         let rel = path.strip_prefix(ctx.pkg_root).unwrap_or(&path);
@@ -436,6 +436,28 @@ impl KillerCache {
             }
         }
         enc.finish(KILLER_CACHE_SCHEMA_VERSION)
+    }
+
+    /// Return `true` iff any cached entry for `file_key` relies on a repo test-tree fingerprint.
+    pub fn file_needs_tree_fingerprint(&self, file_key: &str) -> bool {
+        self.entries
+            .get(file_key)
+            .is_some_and(|list| list.iter().any(|e| e.killer_spec_rel.is_none()))
+    }
+
+    /// Return `true` iff any newly killed site lacks an existing per-spec killer file on disk.
+    pub fn needs_tree_fp_for_record(
+        root: &Path,
+        executed: &[Site],
+        outcomes: &HashMap<String, String>,
+        killers: &HashMap<String, String>,
+    ) -> bool {
+        executed.iter().any(|site| {
+            outcomes.get(&site.mutation_id).map(String::as_str) == Some("killed")
+                && !killers
+                    .get(&site.mutation_id)
+                    .is_some_and(|rel| root.join(rel).is_file())
+        })
     }
 
     /// Compute the test-tree fingerprint for `source_path`, memoizing pure package walks per run.
@@ -833,6 +855,59 @@ mod tests {
 
         let body_no_tests = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
         assert!(test_tree_fingerprint(&root, &src, body_no_tests, &TestDiscover).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_hidden_dirs_and_detects_lazy_tree_fingerprint_need() {
+        let root = make_temp("hidden_and_lazy");
+        fs::write(root.join("package.json"), "{}").unwrap();
+        let src = root.join("src").join("a.ts");
+        let spec = root.join("src").join("a.test.ts");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "export const x = 1;").unwrap();
+        fs::write(&spec, "test('ok', () => {});").unwrap();
+        let fp_before = test_tree_fingerprint(&root, &src, "", &TestDiscover).expect("fp");
+        let hidden = root.join(".alma-snapshots");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("ghost.test.ts"), "ignored").unwrap();
+        let fp_after = test_tree_fingerprint(&root, &src, "", &TestDiscover).expect("fp");
+        assert_eq!(fp_before, fp_after);
+
+        let mut cache = KillerCache::new();
+        assert!(!cache.file_needs_tree_fingerprint("src/a.ts"));
+        cache.insert_entry(
+            "src/a.ts".into(),
+            KillerEntry {
+                form_digest: "d".into(),
+                mutation_id: "m1".into(),
+                runner_fingerprint: "r".into(),
+                killer_spec_rel: Some("src/a.test.ts".into()),
+                killer_spec_stamp: None,
+                test_tree_fingerprint: None,
+            },
+        );
+        assert!(!cache.file_needs_tree_fingerprint("src/a.ts"));
+        cache.insert_entry(
+            "src/a.ts".into(),
+            KillerEntry {
+                form_digest: "d".into(),
+                mutation_id: "m2".into(),
+                runner_fingerprint: "r".into(),
+                killer_spec_rel: None,
+                killer_spec_stamp: None,
+                test_tree_fingerprint: Some("t".into()),
+            },
+        );
+        assert!(cache.file_needs_tree_fingerprint("src/a.ts"));
+
+        let s1 = sample_site("m1");
+        let outcomes = HashMap::from([("m1".into(), "killed".into())]);
+        let with_file = HashMap::from([("m1".into(), "src/a.test.ts".into())]);
+        assert!(!KillerCache::needs_tree_fp_for_record(&root, std::slice::from_ref(&s1), &outcomes, &with_file));
+        let missing = HashMap::new();
+        assert!(KillerCache::needs_tree_fp_for_record(&root, &[s1], &outcomes, &missing));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -236,11 +236,18 @@ function syncProbingHooks(rt, pc) {
   }
 }
 
+function syncBailConfig(ws, pc) {
+  if (ws && ws.config && pc && pc.__mutator_disable_bail__ !== undefined) {
+    ws.config.bail = pc.__mutator_disable_bail__ ? 0 : 1;
+  }
+}
+
 export function syncActiveMutantGlobal(rt) {
   const ws = rt.__vitest_worker__;
   const pc = ws && ws.providedContext;
   rt.__MUTATOR_ACTIVE__ = readActiveId(pc, rt.__MUTATOR_ACTIVE__);
   rt.__MUTATOR_ACTIVE_SET__ = toActiveIdSet(pc ? pc.__mutator_active_ids__ : undefined);
+  syncBailConfig(ws, pc);
   syncProbingHooks(rt, pc);
 }
 
@@ -288,6 +295,7 @@ const STATE_GUARD_SERIALIZED = [
   readActiveId,
   toActiveIdSet,
   syncProbingHooks,
+  syncBailConfig,
   syncActiveMutantGlobal,
   runStateGuardStep,
 ];
@@ -789,36 +797,38 @@ function normalizeActiveIds(activeIds) {
 
 function normalizeProvideTarget(activeId) {
   if (Array.isArray(activeId)) {
-    return { value: 0, ids: normalizeActiveIds(activeId) };
+    return { value: 0, ids: normalizeActiveIds(activeId), disableBail: false };
   }
   if (activeId && typeof activeId === 'object') {
     const ids = normalizeActiveIds(activeId.ids);
     const value = ids.length > 0 ? 0 : (typeof activeId.id === 'number' ? activeId.id : 0);
-    return { value, ids };
+    return { value, ids, disableBail: activeId.disableBail === true };
   }
-  return { value: typeof activeId === 'number' ? activeId : 0, ids: [] };
+  return { value: typeof activeId === 'number' ? activeId : 0, ids: [], disableBail: false };
 }
 
-function provideOnTarget(target, value, ids, isProbing) {
+function provideOnTarget(target, value, ids, isProbing, disableBail) {
   if (!target || typeof target.provide !== 'function') return;
   target.provide('__mutator_active__', value);
   target.provide('__mutator_active_ids__', ids);
   target.provide('__mutator_probing__', isProbing);
+  target.provide('__mutator_disable_bail__', Boolean(disableBail));
 }
 
-function provideMutantState(vitestInstance, value, ids, probing) {
+function provideMutantState(vitestInstance, value, ids, probing, disableBail = false) {
   const isProbing = Boolean(probing);
+  const noBail = Boolean(disableBail);
   globalThis.__MUTATOR_ACTIVE__ = value;
   globalThis.__MUTATOR_ACTIVE_SET__ = ids.length > 0 ? new Set(ids) : undefined;
-  provideOnTarget(vitestInstance, value, ids, isProbing);
+  provideOnTarget(vitestInstance, value, ids, isProbing, noBail);
   for (const project of vitestInstance.projects || []) {
-    provideOnTarget(project, value, ids, isProbing);
+    provideOnTarget(project, value, ids, isProbing, noBail);
   }
 }
 
 export function provideActiveMutant(vitestInstance, activeId, probing = false) {
-  const { value, ids } = normalizeProvideTarget(activeId);
-  provideMutantState(vitestInstance, value, ids, probing);
+  const { value, ids, disableBail } = normalizeProvideTarget(activeId);
+  provideMutantState(vitestInstance, value, ids, probing, disableBail);
 }
 
 function resolveFallbackEntry(state, msg, cwd) {
@@ -861,8 +871,9 @@ export async function prepareSchemataRun({ vitest, state, poolCtrl, msg, cwd, re
   const hasFallback = typeof msg.fallbackSource === 'string';
   const invalidated = transitionFallbackEntries(state, msg, cwd, hasFallback);
   const probing = Boolean(msg.probeSetupFile || msg.probing);
+  const disableBail = msg.disableBail === true;
   const { value, ids } = resolveRunActiveState(msg, hasFallback);
-  provideMutantState(vitest, value, ids, probing);
+  provideMutantState(vitest, value, ids, probing, disableBail);
 
   if (invalidated.length === 0) {
     clearStateFn(vitest.state);

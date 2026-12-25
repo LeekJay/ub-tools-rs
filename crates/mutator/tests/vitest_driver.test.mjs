@@ -1319,10 +1319,12 @@ test('Schemata mode reports driver_error, supports filter-only set_schemata_file
 test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection diagnostics work cleanly', async () => {
   const rt = {
     __vitest_worker__: {
+      config: { bail: 1 },
       providedContext: {
         __mutator_active__: 0,
         __mutator_active_ids__: [2, 5],
         __mutator_probing__: true,
+        __mutator_disable_bail__: true,
       },
     },
     __MUTATOR_HIT__: () => {},
@@ -1331,16 +1333,19 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
   syncActiveMutantGlobal(rt);
   assert.ok(rt.__MUTATOR_ACTIVE_SET__ instanceof Set);
   assert.deepEqual(Array.from(rt.__MUTATOR_ACTIVE_SET__), [2, 5]);
+  assert.equal(rt.__vitest_worker__.config.bail, 0);
   assert.equal(typeof rt.__MUTATOR_INFECT__, 'function');
 
   rt.__vitest_worker__.providedContext = {
     __mutator_active__: 3,
     __mutator_active_ids__: [],
     __mutator_probing__: false,
+    __mutator_disable_bail__: false,
   };
   syncActiveMutantGlobal(rt);
   assert.equal(rt.__MUTATOR_ACTIVE__, 3);
   assert.equal(rt.__MUTATOR_ACTIVE_SET__, undefined);
+  assert.equal(rt.__vitest_worker__.config.bail, 1);
   assert.equal(rt.__MUTATOR_HIT__, undefined);
   assert.equal(rt.__MUTATOR_INFECT__, undefined);
 
@@ -1350,11 +1355,13 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
     provide(k, v) { provided.push([k, v]); },
     projects: [{ provide(k, v) { projProvided.push([k, v]); } }],
   };
-  provideActiveMutant(fakeV, { id: 9, ids: [4, 7] }, false);
+  provideActiveMutant(fakeV, { id: 9, ids: [4, 7], disableBail: true }, false);
   assert.equal(globalThis.__MUTATOR_ACTIVE__, 0);
   assert.deepEqual(Array.from(globalThis.__MUTATOR_ACTIVE_SET__), [4, 7]);
   assert.deepEqual(provided.find(([k]) => k === '__mutator_active_ids__')[1], [4, 7]);
   assert.deepEqual(projProvided.find(([k]) => k === '__mutator_active_ids__')[1], [4, 7]);
+  assert.equal(provided.find(([k]) => k === '__mutator_disable_bail__')[1], true);
+  assert.equal(projProvided.find(([k]) => k === '__mutator_disable_bail__')[1], true);
   provideActiveMutant(fakeV, [8, 0, -1], true);
   assert.deepEqual(Array.from(globalThis.__MUTATOR_ACTIVE_SET__), [8]);
   provideActiveMutant(fakeV, 5, false);
@@ -1421,16 +1428,18 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
     `export const seen = { bails: [] };
      export async function createVitest() {
        const cfg = { root: process.cwd(), bail: 1 };
+       const cfgOverride = { bail: 1 };
        const proj = { config: { bail: 1 }, serializedConfig: { bail: 1 }, provide() {}, vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } } };
        return {
          config: cfg,
+         configOverride: cfgOverride,
          projects: [proj],
          provide() {},
          state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
          watcher: { changedTests: new Set(), invalidates: new Set() },
          async getRelevantTestSpecifications() { return [{ moduleId: 'a.spec.ts', project: proj }, { moduleId: 'b.spec.ts', project: proj }]; },
          async runTestSpecifications() {
-           seen.bails.push([cfg.bail, proj.config.bail, proj.serializedConfig.bail]);
+           seen.bails.push([cfg.bail, cfgOverride.bail, proj.config.bail, proj.serializedConfig.bail]);
            return {
              testModules: [
                { moduleId: 'a.spec.ts', ok: () => false, errors: () => [], children: { allTests: () => [{ id: 'ta1', name: 'ta1', result: () => ({ state: 'failed', errors: [new Error('fa')] }) }] } },
@@ -1456,8 +1465,8 @@ test('syncActiveMutantGlobal, provideActiveMutant, disableBail, and infection di
   await handleRun({ id: 201, activeMutantIds: [1, 2], disableBail: true });
   await handleRun({ id: 202, activeMutantId: 1 });
 
-  assert.deepEqual(vMod.seen.bails[0], [0, 0, 0], 'disableBail must set bail=0 on vitest and projects');
-  assert.deepEqual(vMod.seen.bails[1], [1, 1, 1], 'bail must restore to 1 after run');
+  assert.deepEqual(vMod.seen.bails[0], [0, 0, 0, 0], 'disableBail must set bail=0 on vitest, configOverride, and projects');
+  assert.deepEqual(vMod.seen.bails[1], [1, 1, 1, 1], 'bail must restore to 1 after run');
   const byId = new Map(readReplies().map((r) => [r.id, r]));
   assert.deepEqual(byId.get(201).failingTestIds, ['ta1', 'tb1']);
   assert.deepEqual(byId.get(201).failingSpecRels, ['a.spec.ts', 'b.spec.ts']);

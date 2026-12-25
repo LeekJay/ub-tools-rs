@@ -941,6 +941,7 @@ function pushBailTarget(targets, cfg) {
 function snapshotBailTargets(vitestInstance) {
   const targets = [];
   pushBailTarget(targets, vitestInstance.config);
+  pushBailTarget(targets, vitestInstance.configOverride);
   for (const project of vitestInstance.projects || []) {
     pushBailTarget(targets, project?.config);
     pushBailTarget(targets, project?.serializedConfig);

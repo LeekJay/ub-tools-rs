@@ -1642,7 +1642,10 @@ fn filter_batch_sites_with_killer_cache<P: CliProvider + Sync>(
         xcode_scheme: ctx.options.xcode_scheme.as_deref(),
         xcode_destination: ctx.options.xcode_destination.as_deref(),
     });
-    let tree_fp = cache.current_tree_fingerprint(ctx.root, info.path, info.source, ctx.provider);
+    let tree_fp = cache
+        .file_needs_tree_fingerprint(info.file_key)
+        .then(|| cache.current_tree_fingerprint(ctx.root, info.path, info.source, ctx.provider))
+        .flatten();
     let kctx = KillContext {
         file_key: info.file_key,
         runner_fp: &runner_fp,

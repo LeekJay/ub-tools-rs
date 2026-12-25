@@ -42,7 +42,7 @@ const EAGER_CALLBACK_METHODS: &[&str] = &[
 /// so source line numbers above are never shifted.
 pub const SCHEMATA_RUNTIME_HELPERS: &str = concat!(
     "\n;function __mut_id(){const w=globalThis.__vitest_worker__;return w&&w.providedContext&&w.providedContext.__mutator_active__!==void 0?w.providedContext.__mutator_active__:(globalThis.__MUTATOR_ACTIVE__??0);}",
-    "function __mut_on(i){if(__mut_id()===i)return true;const s=globalThis.__MUTATOR_ACTIVE_SET__;return !!s&&(s.has?s.has(i):!!s[i]);}",
+    "function __mut_on(i){if(__mut_id()===i)return true;const w=globalThis.__vitest_worker__,p=w&&w.providedContext&&w.providedContext.__mutator_active_ids__;if(Array.isArray(p))return p.includes(i);const s=globalThis.__MUTATOR_ACTIVE_SET__;return !!s&&(s.has?s.has(i):!!s[i]);}",
     "function __mut_hit(i){const h=globalThis.__MUTATOR_HIT__;if(h)h(i);return __mut_on(i);}",
     "function __mut_prim(v){return v===null||(typeof v!=='object'&&typeof v!=='function');}",
     "function __mut_inf(i){const f=globalThis.__MUTATOR_INFECT__;if(f)f(i);}",
@@ -1452,6 +1452,11 @@ if (m.gtCheck(5, 5) !== true) throw new Error('active set gt failed');
 if (m.nulCheck(0, () => 'alt') !== 'alt') throw new Error('active set nul failed');
 if (m.addCheck(2, 3) !== 5) throw new Error('inactive add must stay original');
 globalThis.__MUTATOR_ACTIVE_SET__ = undefined;
+globalThis.__vitest_worker__ = {{ providedContext: {{ __mutator_active_ids__: [{gt_id}, {nul_id}] }} }};
+if (m.gtCheck(5, 5) !== true) throw new Error('provided active ids gt failed');
+if (m.nulCheck(0, () => 'alt') !== 'alt') throw new Error('provided active ids nul failed');
+if (m.addCheck(2, 3) !== 5) throw new Error('inactive provided add must stay original');
+globalThis.__vitest_worker__ = undefined;
 console.log('INFECT_OK');
 "#,
             mod_path.to_string_lossy().replace('\\', "/")
