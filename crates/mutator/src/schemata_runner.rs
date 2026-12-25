@@ -239,6 +239,7 @@ struct SharedTierCtx<'a, R> {
     is_final_tier: bool,
     router: &'a CoverageRouter,
     outcomes: &'a Mutex<HashMap<String, String>>,
+    killers: &'a Mutex<HashMap<String, String>>,
     done_counter: &'a AtomicUsize,
     canary_triggered_isolate: &'a AtomicBool,
 }
@@ -791,7 +792,7 @@ fn build_fallback_patch(req: &FileExecutionRequest<'_>, site: &Site) -> Result<S
 fn outcome_from_vitest(
     outcome: VitestRunOutcome,
     router: &CoverageRouter,
-) -> (Option<SiteRunOutcome>, bool) {
+) -> (Option<SiteRunOutcome>, Option<String>, bool) {
     match outcome {
         VitestRunOutcome::Completed {
             passed: true,
@@ -804,6 +805,7 @@ fn outcome_from_vitest(
                 label: "SURVIVED",
                 seconds,
             }),
+            None,
             false,
         ),
         VitestRunOutcome::Completed {
@@ -813,8 +815,8 @@ fn outcome_from_vitest(
             failing_spec_rel,
             ..
         } => {
-            if let Some(spec) = failing_spec_rel {
-                router.record_killer(&spec);
+            if let Some(ref spec) = failing_spec_rel {
+                router.record_killer(spec);
             }
             (
                 Some(SiteRunOutcome {
@@ -822,6 +824,7 @@ fn outcome_from_vitest(
                     label: "KILLED",
                     seconds,
                 }),
+                failing_spec_rel,
                 false,
             )
         }
@@ -831,9 +834,10 @@ fn outcome_from_vitest(
                 label: "TIMEOUT",
                 seconds,
             }),
+            None,
             true,
         ),
-        VitestRunOutcome::Completed { dirty: true, .. } => (None, true),
+        VitestRunOutcome::Completed { dirty: true, .. } => (None, None, true),
     }
 }
 
@@ -992,8 +996,14 @@ fn retry_driver_error_safely<R: Runner>(
         );
         fresh.worker.close();
         if let Ok(v_out) = retry_res
-            && let (Some(outcome), _) = outcome_from_vitest(v_out, ctx.router)
+            && let (Some(outcome), killer, _) = outcome_from_vitest(v_out, ctx.router)
         {
+            if let Some(spec) = killer {
+                ctx.killers
+                    .lock()
+                    .expect("killers lock")
+                    .insert(site.mutation_id.clone(), spec);
+            }
             return outcome;
         }
     }
@@ -1077,12 +1087,20 @@ fn execute_site_on_slot<R: Runner>(
     );
     match run_res {
         Ok(v_out) => {
-            let (maybe_out, dirty) = outcome_from_vitest(v_out, ctx.router);
+            let (maybe_out, killer, dirty) = outcome_from_vitest(v_out, ctx.router);
             if dirty && let Some(old) = slot.worker.take() {
                 old.worker.close();
             }
             match maybe_out {
-                Some(out) => out,
+                Some(out) => {
+                    if let Some(spec) = killer {
+                        ctx.killers
+                            .lock()
+                            .expect("killers lock")
+                            .insert(site.mutation_id.clone(), spec);
+                    }
+                    out
+                }
                 None => retry_driver_error_safely(
                     ctx,
                     slot,
@@ -1185,6 +1203,10 @@ fn apply_canary_recheck_status<'s, R: Runner>(
     if status == "killed" {
         return;
     }
+    ctx.killers
+        .lock()
+        .expect("killers lock")
+        .remove(&record.site.mutation_id);
     if status == "survived" && !ctx.is_final_tier {
         ctx.done_counter.fetch_sub(1, Ordering::Relaxed);
         ctx.outcomes
@@ -1369,6 +1391,10 @@ fn attribute_packed_batch<'s, R: Runner>(
         let (_, site) = remaining[entry.local_idx];
         if let Some(killer) = matching_killer_spec(entry, &failing_tests, &failing_specs) {
             ctx.router.record_killer(&killer);
+            ctx.killers
+                .lock()
+                .expect("killers lock")
+                .insert(site.mutation_id.clone(), killer);
             if !ctx.isolate_effective {
                 track.killed_while_noiso.push(KilledRecord {
                     orig_idx: entry.orig_idx,
@@ -1682,6 +1708,7 @@ struct TierExecState<'a, R> {
     runner: &'a R,
     boot_timeout: f64,
     outcomes: &'a Mutex<HashMap<String, String>>,
+    killers: &'a Mutex<HashMap<String, String>>,
     done_counter: &'a AtomicUsize,
 }
 
@@ -1767,6 +1794,7 @@ fn execute_schemata_tier<'s, R: Runner + Sync>(
         is_final_tier: step.is_final,
         router: &router,
         outcomes: state.outcomes,
+        killers: state.killers,
         done_counter: state.done_counter,
         canary_triggered_isolate: &canary_triggered,
     };
@@ -1884,6 +1912,7 @@ pub(crate) fn execute_vitest_schemata_plan<R: Runner + Sync>(
     };
 
     let outcomes = Mutex::new(HashMap::with_capacity(args.req.selected.len()));
+    let killers = Mutex::new(HashMap::new());
     let done_counter = AtomicUsize::new(0);
     let state = TierExecState {
         args,
@@ -1891,6 +1920,7 @@ pub(crate) fn execute_vitest_schemata_plan<R: Runner + Sync>(
         runner,
         boot_timeout: args.req.timeout_policy.persistent_boot(),
         outcomes: &outcomes,
+        killers: &killers,
         done_counter: &done_counter,
     };
     if let Err(err) =
@@ -1900,6 +1930,7 @@ pub(crate) fn execute_vitest_schemata_plan<R: Runner + Sync>(
     }
 
     let final_outcomes = outcomes.into_inner().expect("outcomes unwrap");
+    let final_killers = killers.into_inner().expect("killers unwrap");
     log_schemata_done(
         args.req.file_key,
         &final_outcomes,
@@ -1907,6 +1938,7 @@ pub(crate) fn execute_vitest_schemata_plan<R: Runner + Sync>(
     );
     SchemataExecution::Done(PlanExecutionOutcome::Completed {
         outcomes: final_outcomes,
+        killers: final_killers,
     })
 }
 
@@ -2095,7 +2127,7 @@ export async function createVitest(_mode, cli, viteOverrides) {
         drop(pool);
         assert!(!tmp.join("target").exists(), "zero overlays must be created in target repo");
         match res {
-            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 assert_eq!(outcomes.get(&sites[0].mutation_id).map(String::as_str), Some("killed"));
                 assert_eq!(
                     outcomes.get(&sites[1].mutation_id).map(String::as_str),
@@ -2193,7 +2225,7 @@ export async function createVitest(_mode, cli) {
         );
         drop(pool);
         match res {
-            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 assert_eq!(
                     outcomes.get(&sites[0].mutation_id).map(String::as_str),
                     Some("survived"),
@@ -2348,7 +2380,7 @@ export async function createVitest(_mode, cli) {
             &SubprocessPassRunner,
             &mut baselines,
         ) {
-            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 assert_eq!(
                     outcomes.get(&sites[0].mutation_id).map(String::as_str),
                     Some("timeout"),
@@ -2547,7 +2579,7 @@ export async function createVitest(_mode, cli, viteOverrides) {
             &SubprocessPassRunner,
             &mut baselines,
         ) {
-            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 assert_eq!(outcomes.get(&sites_a[0].mutation_id).map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get(&sites_a[1].mutation_id).map(String::as_str), Some("killed"));
             }
@@ -2627,7 +2659,7 @@ export async function createVitest(_mode, cli, viteOverrides) {
                 &SubprocessPassRunner,
                 &mut batch_baselines,
             ) {
-                SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                     assert_eq!(outcomes.len(), 2);
                     assert_eq!(outcomes.get(&sites[0].mutation_id).map(String::as_str), Some("killed"));
                 }
@@ -2804,7 +2836,7 @@ export async function createVitest(_mode, cli) {
             &mut baselines,
         );
         match res1 {
-            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 assert_eq!(outcomes.get(&all_sites[0].mutation_id).map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get(&all_sites[1].mutation_id).map(String::as_str), Some("survived"));
                 assert_eq!(outcomes.get(&all_sites[2].mutation_id).map(String::as_str), Some("survived"));
@@ -2843,7 +2875,7 @@ export async function createVitest(_mode, cli) {
             &mut baselines2,
         );
         match res2 {
-            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 assert_eq!(outcomes.get(&all_sites[0].mutation_id).map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get(&all_sites[1].mutation_id).map(String::as_str), Some("survived"));
             }

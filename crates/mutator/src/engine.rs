@@ -532,6 +532,17 @@ fn resolve_test_plan<E: EngineProvider>(
         opts.xcode_scheme,
         opts.xcode_destination,
     );
+    if opts.test_command.is_none()
+        && allows_persistent
+        && opts.schemata_mode != SchemataMode::Disabled
+    {
+        if language == "python" && opts.persistent_mode == PersistentRunnerMode::Auto {
+            return TestPlan::PythonPersistent { command, cwd };
+        }
+        if language == "rust" {
+            return TestPlan::RustSchemata { command, cwd };
+        }
+    }
     TestPlan::subprocess(command, cwd)
 }
 
@@ -710,13 +721,14 @@ fn map_plan_execution_outcome(
     outcome: PlanExecutionOutcome,
     file_key: &str,
     outcomes: &mut HashMap<String, String>,
-) -> Result<(), Box<RunResult>> {
+) -> Result<HashMap<String, String>, Box<RunResult>> {
     match outcome {
         PlanExecutionOutcome::Completed {
             outcomes: executed_outcomes,
+            killers,
         } => {
             outcomes.extend(executed_outcomes);
-            Ok(())
+            Ok(killers)
         }
         PlanExecutionOutcome::BaselineFailed {
             command_display,
@@ -753,9 +765,9 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
     worker_ctx: Option<&mut WorkerContext>,
     provider: &E,
     outcomes: &mut HashMap<String, String>,
-) -> Result<(), Box<RunResult>> {
+) -> Result<HashMap<String, String>, Box<RunResult>> {
     if exec.selected.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
     let mut owned_ctx;
     let ctx_ref = match worker_ctx {
@@ -923,6 +935,7 @@ fn apply_killer_cache<E: EngineProvider>(
         runner_fp: &runner_fp,
         digests,
         test_tree_fp: tree_fp.as_deref(),
+        killers: None,
     };
     let (remaining, skipped) = cache.partition_cached_kills(&loaded.root, &selected, &kctx);
     for mutation_id in skipped {
@@ -978,7 +991,7 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         digests: &digests,
         selected: &remaining,
     };
-    if let Err(early) = execute_selected_sites(
+    let killers = match execute_selected_sites(
         &exec_ctx,
         runner,
         opts,
@@ -987,8 +1000,9 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         provider,
         &mut outcomes,
     ) {
-        return *early;
-    }
+        Ok(k) => k,
+        Err(early) => return *early,
+    };
 
     let (executed_killed, executed_survived, executed_timeout) =
         count_executed_outcomes(&remaining, &outcomes);
@@ -1016,8 +1030,9 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
             runner_fp: &state.runner_fp,
             digests: &digests,
             test_tree_fp: state.tree_fp.as_deref(),
+            killers: Some(&killers),
         };
-        cache.record_kills(&kctx, &remaining, &outcomes);
+        cache.record_kills(&loaded.root, &kctx, &remaining, &outcomes);
     }
     restore_if_dirty(&loaded.path, &loaded.original);
 

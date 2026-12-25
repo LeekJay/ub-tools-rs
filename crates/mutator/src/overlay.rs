@@ -658,7 +658,10 @@ pub(crate) struct FileExecutionRequest<'a> {
 
 #[derive(Debug)]
 pub(crate) enum PlanExecutionOutcome {
-    Completed { outcomes: HashMap<String, String> },
+    Completed {
+        outcomes: HashMap<String, String>,
+        killers: HashMap<String, String>,
+    },
     BaselineFailed {
         command_display: String,
         output_tail: String,
@@ -1036,7 +1039,10 @@ pub(crate) fn execute_subprocess_plan<R: Runner + Sync>(
         extra_config,
     };
     match run_subprocess_pool(&pool_args, runner, &mut outcomes) {
-        Ok(()) => PlanExecutionOutcome::Completed { outcomes },
+        Ok(()) => PlanExecutionOutcome::Completed {
+            outcomes,
+            killers: HashMap::new(),
+        },
         Err(err) => PlanExecutionOutcome::OverlayError(err),
     }
 }

@@ -1466,7 +1466,10 @@ pub(crate) fn execute_vitest_persistent_plan<R: Runner + Sync>(
 
     let mut outcomes = HashMap::new();
     tracker.finish(&mut outcomes);
-    PlanExecutionOutcome::Completed { outcomes }
+    PlanExecutionOutcome::Completed {
+        outcomes,
+        killers: HashMap::new(),
+    }
 }
 
 #[cfg(test)]

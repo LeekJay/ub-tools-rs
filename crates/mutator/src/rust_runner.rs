@@ -2,8 +2,6 @@
 //! error-span site pruning, baseline reachability probing, and direct single-threaded test
 //! binary execution.
 
-#![allow(dead_code)] // Wired into workers.rs by Wave 2 integrator.
-
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
@@ -56,7 +54,9 @@ pub(crate) struct RustSchemataStats {
 pub(crate) struct RustSchemataRunResult {
     pub plan_outcome: PlanExecutionOutcome,
     /// Map of `mutation_id` -> stable killing test binary identifier (e.g. `"lib"`, `"test:it"`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub killers: HashMap<String, String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub stats: RustSchemataStats,
 }
 
@@ -621,7 +621,6 @@ fn run_binary_direct(
 struct CompileLoopOutcome {
     plan: RustSchemataPlan,
     binaries: Vec<CompiledTestBinary>,
-    compile_error: Option<String>,
 }
 
 struct CompileTarget<'a> {
@@ -638,7 +637,6 @@ fn compile_with_pruning(
     stats: &mut RustSchemataStats,
 ) -> CompileLoopOutcome {
     let mut excluded_ids = HashSet::new();
-    let mut last_error = None;
     let mut last_plan =
         compile_rust_schemata_excluding(target.source_str, target.selected, &excluded_ids);
 
@@ -647,21 +645,22 @@ fn compile_with_pruning(
             return CompileLoopOutcome {
                 plan: last_plan,
                 binaries: Vec::new(),
-                compile_error: last_error,
             };
         }
-        if let Err(err) = pool.swap_mutated_file(
-            target.rel_root,
-            target.original_bytes,
-            last_plan.transformed_source.as_bytes(),
-        ) {
+        if pool
+            .swap_mutated_file(
+                target.rel_root,
+                target.original_bytes,
+                last_plan.transformed_source.as_bytes(),
+            )
+            .is_err()
+        {
             return CompileLoopOutcome {
                 plan: last_plan,
                 binaries: Vec::new(),
-                compile_error: Some(err.to_string()),
             };
         }
-        let (code, parsed, stderr) = compile_rust_once(pool, target.rel_root, target.rel_pkg);
+        let (code, parsed, _stderr) = compile_rust_once(pool, target.rel_root, target.rel_pkg);
         stats.compile_attempts += 1;
         if code == 0 && !parsed.binaries.is_empty() {
             stats.successful_compiles += 1;
@@ -669,18 +668,12 @@ fn compile_with_pruning(
             return CompileLoopOutcome {
                 plan: last_plan,
                 binaries: parsed.binaries,
-                compile_error: None,
             };
         }
         let new_excludes: Vec<usize> = map_error_spans_to_site_ids(&last_plan, &parsed.error_spans)
             .into_iter()
             .filter(|id| excluded_ids.insert(*id))
             .collect();
-        last_error = Some(if !parsed.errors_tail.is_empty() {
-            parsed.errors_tail.join("\n")
-        } else {
-            tail_lines(&stderr, 20)
-        });
         if new_excludes.is_empty() || attempt == MAX_PRUNE_RETRIES {
             break;
         }
@@ -692,7 +685,6 @@ fn compile_with_pruning(
     CompileLoopOutcome {
         plan: last_plan,
         binaries: Vec::new(),
-        compile_error: last_error,
     }
 }
 
@@ -1091,6 +1083,7 @@ pub(crate) fn execute_rust_schemata_plan<R: Runner + Sync>(
         match run_fallback_sites(req, fallback_sites, runner, baselines, &fb) {
             PlanExecutionOutcome::Completed {
                 outcomes: fb_outcomes,
+                ..
             } => {
                 outcomes.extend(fb_outcomes);
             }
@@ -1105,7 +1098,10 @@ pub(crate) fn execute_rust_schemata_plan<R: Runner + Sync>(
     }
 
     RustSchemataRunResult {
-        plan_outcome: PlanExecutionOutcome::Completed { outcomes },
+        plan_outcome: PlanExecutionOutcome::Completed {
+            outcomes,
+            killers: killers.clone(),
+        },
         killers,
         stats,
     }
@@ -1230,7 +1226,7 @@ mod tests {
         assert_eq!(result.killers.get("m-1").map(String::as_str), Some("lib"));
 
         let outcomes = match result.plan_outcome {
-            PlanExecutionOutcome::Completed { outcomes } => outcomes,
+            PlanExecutionOutcome::Completed { outcomes, .. } => outcomes,
             other => panic!("expected Completed, got {other:?}"),
         };
         assert_eq!(outcomes.get("m-1").map(String::as_str), Some("killed"));

@@ -72,6 +72,7 @@ pub struct KillContext<'a> {
     pub runner_fp: &'a str,
     pub digests: &'a HashMap<(String, String), String>,
     pub test_tree_fp: Option<&'a str>,
+    pub killers: Option<&'a HashMap<String, String>>,
 }
 
 /// In-memory view of the external per-repository killer cache.
@@ -314,6 +315,24 @@ fn decode_file_entries(dec: &mut CacheDecoder<'_>) -> Option<(String, Vec<Killer
     Some((key, list))
 }
 
+fn verified_killer_stamp(
+    root: &Path,
+    ctx: &KillContext<'_>,
+    mutation_id: &str,
+) -> (Option<String>, Option<FileStamp>) {
+    let Some(rel) = ctx.killers.and_then(|map| map.get(mutation_id)) else {
+        return (None, None);
+    };
+    let candidate = root.join(rel);
+    if !candidate.is_file() {
+        return (None, None);
+    }
+    match FileStamp::from_paths(&candidate, 0, 0) {
+        Some(stamp) => (Some(rel.clone()), Some(stamp)),
+        None => (None, None),
+    }
+}
+
 fn upsert_entry(list: &mut Vec<KillerEntry>, entry: KillerEntry) -> bool {
     if let Some(existing) = list.iter_mut().find(|e| e.mutation_id == entry.mutation_id) {
         if *existing == entry {
@@ -471,16 +490,14 @@ impl KillerCache {
         }
     }
 
-    /// Record newly `"killed"` sites from `executed` when a verifiable test-tree stamp exists.
+    /// Record newly `"killed"` sites from `executed` when a verifiable killer file or tree stamp exists.
     pub fn record_kills(
         &mut self,
+        root: &Path,
         ctx: &KillContext<'_>,
         executed: &[Site],
         outcomes: &HashMap<String, String>,
     ) -> usize {
-        let Some(tree_fp) = ctx.test_tree_fp else {
-            return 0;
-        };
         let mut added = 0usize;
         for site in executed {
             if outcomes.get(&site.mutation_id).map(String::as_str) != Some("killed") {
@@ -490,13 +507,17 @@ impl KillerCache {
             let Some(form_digest) = ctx.digests.get(&key) else {
                 continue;
             };
+            let (killer_spec_rel, killer_spec_stamp) = verified_killer_stamp(root, ctx, &site.mutation_id);
+            if killer_spec_rel.is_none() && ctx.test_tree_fp.is_none() {
+                continue;
+            }
             let entry = KillerEntry {
                 form_digest: form_digest.clone(),
                 mutation_id: site.mutation_id.clone(),
                 runner_fingerprint: ctx.runner_fp.to_string(),
-                killer_spec_rel: None,
-                killer_spec_stamp: None,
-                test_tree_fingerprint: Some(tree_fp.to_string()),
+                killer_spec_rel,
+                killer_spec_stamp,
+                test_tree_fingerprint: ctx.test_tree_fp.map(str::to_string),
             };
             let list = self.entries.entry(ctx.file_key.to_string()).or_default();
             if upsert_entry(list, entry) {
@@ -683,6 +704,7 @@ mod tests {
             runner_fp: &runner_fp,
             digests: &digests,
             test_tree_fp: Some(&tree_fp),
+            killers: None,
         };
         assert!(cache.matches_kill(&root, &site, &ctx));
 
@@ -755,21 +777,27 @@ mod tests {
             runner_fp: "r1",
             digests: &digests,
             test_tree_fp: None,
+            killers: None,
         };
         // Unverifiable test tree must not write any entry.
         assert_eq!(
-            cache.record_kills(&ctx, &[sample_site("m1")], &HashMap::from([("m1".into(), "killed".into())])),
+            cache.record_kills(&root, &ctx, &[sample_site("m1")], &HashMap::from([("m1".into(), "killed".into())])),
             0
         );
         assert!(!cache.flush_to(&cache_file, &HashSet::new()));
         assert!(!cache_file.exists());
 
+        // Non-file killer label (e.g. Rust binary key "lib") must not store killer_spec_rel.
+        let lib_killer = HashMap::from([("m1".into(), "lib".into())]);
         let ctx_ok = KillContext {
             test_tree_fp: Some("tree-1"),
+            killers: Some(&lib_killer),
             ..ctx
         };
         let outcomes = HashMap::from([("m1".into(), "killed".into()), ("m2".into(), "survived".into())]);
-        assert_eq!(cache.record_kills(&ctx_ok, &[sample_site("m1"), sample_site("m2")], &outcomes), 1);
+        assert_eq!(cache.record_kills(&root, &ctx_ok, &[sample_site("m1"), sample_site("m2")], &outcomes), 1);
+        assert_eq!(cache.entries["src/lib.rs"][0].killer_spec_rel, None);
+        assert_eq!(cache.entries["src/lib.rs"][0].killer_spec_stamp, None);
         let (remaining, skipped) =
             cache.partition_cached_kills(&root, &[sample_site("m1"), sample_site("m2")], &ctx_ok);
         assert_eq!(skipped, vec!["m1".to_string()]);

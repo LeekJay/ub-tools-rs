@@ -1646,6 +1646,7 @@ fn build_single_batch_target<P: CliProvider + Sync>(
             runner_fp: &runner_fp,
             digests: &digests,
             test_tree_fp: tree_fp.as_deref(),
+            killers: None,
         };
         selected = cache.partition_cached_kills(ctx.root, &selected, &kctx).0;
     }

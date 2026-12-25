@@ -22,6 +22,7 @@ python "<skill-dir>/scripts/gate_check.py" --strict [--base <ref>] [--crap-scope
 ```
 
 - Automatically handles Go test output (`ok ...` lines printed to `stdout` before JSON `{` in `crapper --json` and `mutator --json`).
+- Automatically passes `--use-existing-coverage` (and sets `"reused_coverage": true`) to `mutator` when `crapper` produced fresh coverage in the same run.
 - Fails on `bouncer` warnings when `--strict` is set, fails on stale coverage (`older than`), and fails on `dryer` JSON `summary.duplicates > 0`.
 
 ## `bouncer` (Boundaries: `guard`, `deps`, `contract`)
@@ -71,7 +72,9 @@ dryer --focus-changed --json --threshold 0.8
    ```sh
    mutator --lines <n,n,...> --json --no-metrics
    ```
-   - Vitest and `vp test` repos automatically scope related tests via the import graph, inject `--bail=1` and single-worker mode, and reuse persistent per-worker Vitest runners (opt out with `--no-persistent-runner` or `UB_TOOLS_NO_PERSISTENT_RUNNER=1`).
+   - Targeted runs (`--changed`, `--changed-lines`, `--lines`, or explicit paths) invoke scoped coverage automatically, and external `UBC1` killer caching (`mutator-killers`, disabled by `--no-cache` or `--mutate-all`) skips already-killed sites when form digest, runner fingerprint, and killer spec / package test-tree stamps still match without touching `.metrics/`.
+   - Vitest and `vp test` repos use zero-overlay in-memory Mutant Schemata with side-effect-safe infection probing, disjoint conflict-graph packing (up to 16 sites per batch), multi-file `ImportGraph` batch probing, and canary auto-fallback (opt out with `--no-schemata`, `--no-persistent-runner`, or `UB_TOOLS_NO_PERSISTENT_RUNNER=1`).
+   - Python repos use a single-process persistent in-memory driver supporting both `pytest` (preferred, `-x`) and stdlib `unittest` fallback; Rust repos use compile-once Mutant Schemata with a warm external `CARGO_TARGET_DIR`, error-span site pruning, and `UB_TOOLS_RUST_BUILD_JOBS` build concurrency capping (default `min(2, cores/2).max(1)`).
    - For other slow runners, pass `--test-command "<scoped unit test cmd>"`. Set `--timeout <seconds>` to cap hanging mutants.
    - Keep `--no-metrics` when verification must leave `.metrics/mutate/` clean. Full runs without `--no-metrics` write `.metrics/mutate/*.edn` with incremental mid-run checkpoints. Live progress streams on `stderr`.
    - Report killed, survived, uncovered, timed-out, and equivalent/unsupported mutants distinctly, and separate `this run` (`executed_killed` / `executed_survived`) from `carried-forward` snapshot outcomes.

@@ -121,6 +121,14 @@ pub(crate) enum TestPlan {
         command: Command,
         cwd: PathBuf,
     },
+    PythonPersistent {
+        command: Command,
+        cwd: PathBuf,
+    },
+    RustSchemata {
+        command: Command,
+        cwd: PathBuf,
+    },
     VitestPersistent {
         config: Box<crate::vitest::VitestConfig>,
         fallback: Command,
@@ -559,6 +567,46 @@ impl CommandRunner {
     }
 }
 
+fn is_cargo_command(command: &Command) -> bool {
+    match command {
+        Command::Argv(args) => args.first().is_some_and(|prog| {
+            Path::new(prog)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"))
+        }),
+        Command::Shell(text) => {
+            let first = text.split_whitespace().next().unwrap_or("");
+            Path::new(first)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"))
+        }
+    }
+}
+
+fn env_var_non_empty(env: &HashMap<OsString, OsString>, key: &str) -> bool {
+    env.get(std::ffi::OsStr::new(key))
+        .and_then(|v| v.to_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn maybe_cap_cargo_build_jobs(command: &Command, env: &mut HashMap<OsString, OsString>) {
+    if !is_cargo_command(command) {
+        return;
+    }
+    if env_var_non_empty(env, "CARGO_BUILD_JOBS")
+        || env_var_non_empty(env, "UB_TOOLS_RUST_BUILD_JOBS")
+    {
+        return;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let jobs = (cores / 2).clamp(1, 2).to_string();
+    env.insert(OsString::from("CARGO_BUILD_JOBS"), OsString::from(jobs));
+}
+
 impl Runner for CommandRunner {
     fn is_verbose(&self) -> bool {
         self.verbose
@@ -578,6 +626,7 @@ impl Runner for CommandRunner {
             OsString::from("PYTHONDONTWRITEBYTECODE"),
             OsString::from("1"),
         );
+        maybe_cap_cargo_build_jobs(command, &mut environment);
         prefer_worker_sources(cwd, &mut environment);
 
         let Ok((reader, writer)) = std::io::pipe() else {
@@ -751,7 +800,7 @@ pub fn python_command(directory: &Path) -> Vec<String> {
         || (directory.join("setup.cfg").is_file()
             && read_text(&directory.join("setup.cfg")).contains("pytest"));
     if has_pytest {
-        vec![interpreter, "-m".into(), "pytest".into()]
+        vec![interpreter, "-m".into(), "pytest".into(), "-x".into()]
     } else {
         vec![
             interpreter,
@@ -985,7 +1034,8 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
                 "-m".into(),
-                "pytest".into()
+                "pytest".into(),
+                "-x".into()
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1101,7 +1151,7 @@ mod tests {
         let (py_cmd, py_dir) =
             test_plan_with(&root, &go_file, "python", None, None, None, |_, _, _, _| unreachable!());
         assert_eq!(py_dir, resolve_path(&sub));
-        assert!(matches!(py_cmd, Command::Argv(ref v) if v.ends_with(&["pytest".into()])));
+        assert!(matches!(py_cmd, Command::Argv(ref v) if v.ends_with(&["pytest".into(), "-x".into()])));
 
         let (swift_cmd, swift_dir) = test_plan_with(
             &root,
@@ -1359,5 +1409,49 @@ mod tests {
         assert!((ok - 30.0).abs() < f64::EPSILON);
         // Zero baseline (sub-ms stub) never falsely rejects.
         assert!(slow_cap.validate_against_baseline(0.0).is_ok());
+    }
+
+    #[test]
+    fn caps_cargo_build_jobs_only_when_unset() {
+        let mut env = HashMap::new();
+        maybe_cap_cargo_build_jobs(
+            &Command::Argv(vec!["cargo".into(), "test".into()]),
+            &mut env,
+        );
+        let jobs: usize = env
+            .get(std::ffi::OsStr::new("CARGO_BUILD_JOBS"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=2).contains(&jobs));
+
+        let mut env_override = HashMap::from([(
+            OsString::from("CARGO_BUILD_JOBS"),
+            OsString::from("5"),
+        )]);
+        maybe_cap_cargo_build_jobs(&Command::Shell("cargo test".into()), &mut env_override);
+        assert_eq!(
+            env_override.get(std::ffi::OsStr::new("CARGO_BUILD_JOBS")),
+            Some(&OsString::from("5"))
+        );
+
+        let mut env_ub = HashMap::from([(
+            OsString::from("UB_TOOLS_RUST_BUILD_JOBS"),
+            OsString::from("3"),
+        )]);
+        maybe_cap_cargo_build_jobs(
+            &Command::Argv(vec!["cargo".into(), "test".into()]),
+            &mut env_ub,
+        );
+        assert!(!env_ub.contains_key(std::ffi::OsStr::new("CARGO_BUILD_JOBS")));
+
+        let mut env_py = HashMap::new();
+        maybe_cap_cargo_build_jobs(
+            &Command::Argv(vec!["python".into(), "-m".into(), "pytest".into()]),
+            &mut env_py,
+        );
+        assert!(!env_py.contains_key(std::ffi::OsStr::new("CARGO_BUILD_JOBS")));
     }
 }

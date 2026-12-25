@@ -42,16 +42,15 @@ const POST_KILL_REAP: Duration = Duration::from_millis(500);
 const TAIL_LINE_LIMIT: usize = 64;
 
 /// Result of running a Python Mutant Schemata plan without killer metadata.
-#[allow(dead_code)]
 pub(crate) enum PythonSchemataExecution {
     Done(PlanExecutionOutcome),
     Unavailable { reason: String },
 }
 
 /// Result of running a Python Mutant Schemata plan plus killing test file paths per site.
-#[allow(dead_code)]
 pub(crate) struct PythonSchemataRunResult {
     pub execution: PythonSchemataExecution,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub killers: HashMap<String, String>,
 }
 
@@ -1045,7 +1044,7 @@ fn run_subprocess_subset<R: Runner + Sync>(
         checkpoint: req.checkpoint,
     };
     match execute_subprocess_plan(&sub_req, runner, baselines, command, cwd, None) {
-        PlanExecutionOutcome::Completed { outcomes } => Ok(outcomes),
+        PlanExecutionOutcome::Completed { outcomes, .. } => Ok(outcomes),
         other => Err(other),
     }
 }
@@ -1326,7 +1325,10 @@ pub(crate) fn execute_python_schemata_plan_with_killers<R: Runner + Sync>(
     }
 
     PythonSchemataRunResult {
-        execution: PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }),
+        execution: PythonSchemataExecution::Done(PlanExecutionOutcome::Completed {
+            outcomes,
+            killers: killers.clone(),
+        }),
         killers,
     }
 }
@@ -1607,7 +1609,7 @@ class Session:
             &dir,
         );
         match result.execution {
-            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 let gt_id = &sites.iter().find(|s| s.original == ">").unwrap().mutation_id;
                 let add_id = &sites.iter().find(|s| s.original == "+").unwrap().mutation_id;
                 let sub_id = &sites.iter().find(|s| s.original == "-").unwrap().mutation_id;
@@ -1655,7 +1657,7 @@ class Session:
             &dir,
         );
         match canary_res.execution {
-            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 let add_id = &sites.iter().find(|s| s.original == "+").unwrap().mutation_id;
                 assert_eq!(outcomes.get(add_id).map(String::as_str), Some("survived"));
                 assert!(!canary_res.killers.contains_key(add_id));
@@ -1815,7 +1817,7 @@ class Session:
         assert!(stub.calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         match res.execution {
-            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+            PythonSchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes, .. }) => {
                 let gt_id = &sites.iter().find(|s| s.original == ">").unwrap().mutation_id;
                 let add_id = &sites.iter().find(|s| s.original == "+").unwrap().mutation_id;
                 let sub_id = &sites.iter().find(|s| s.original == "-").unwrap().mutation_id;

@@ -18,7 +18,11 @@ pub use crate::overlay::{
 pub(crate) use crate::overlay::{FileExecutionRequest, PlanExecutionOutcome};
 use crate::path_util::{relative_posix, resolve_path};
 use crate::probe::BatchProbeTarget;
-use crate::runner::{BaselineCache, Runner, SchemataMode, TestPlan};
+use crate::python_runner::{
+    PythonSchemataExecution, ReusablePythonPool, execute_python_schemata_plan_with_killers,
+};
+use crate::runner::{BaselineCache, Command, Runner, SchemataMode, TestPlan};
+use crate::rust_runner::{ReusableRustPool, execute_rust_schemata_plan};
 use crate::schemata_runner::{
     ReusableSchemataPool, SchemataExecution, SchemataPlanArgs, SchemataResources,
     execute_vitest_schemata_plan,
@@ -38,6 +42,8 @@ pub struct WorkerContext {
     use_cache: bool,
     pub(crate) reusable_pool: Option<ReusableVitestPool>,
     pub(crate) reusable_schemata_pool: Option<ReusableSchemataPool>,
+    pub(crate) reusable_python_pool: Option<ReusablePythonPool>,
+    pub(crate) reusable_rust_pool: Option<ReusableRustPool>,
     batch_files: Vec<String>,
     batch_probe_targets: Vec<BatchProbeTarget>,
 }
@@ -213,11 +219,18 @@ pub(crate) fn execute_file_plan<R: Runner + Sync>(
     if req.selected.is_empty() {
         return PlanExecutionOutcome::Completed {
             outcomes: HashMap::new(),
+            killers: HashMap::new(),
         };
     }
     match req.plan {
         TestPlan::Subprocess { command, cwd } => {
             execute_subprocess_plan(req, runner, baselines, command, cwd, None)
+        }
+        TestPlan::PythonPersistent { command, cwd } => {
+            dispatch_python_persistent(req, command, cwd, runner, baselines, ctx)
+        }
+        TestPlan::RustSchemata { command, cwd } => {
+            dispatch_rust_schemata(req, command, cwd, runner, baselines, ctx)
         }
         TestPlan::VitestPersistent {
             config,
@@ -237,6 +250,58 @@ pub(crate) fn execute_file_plan<R: Runner + Sync>(
             ctx,
         ),
     }
+}
+
+fn dispatch_python_persistent<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    command: &Command,
+    cwd: &Path,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    ctx: &mut WorkerContext,
+) -> PlanExecutionOutcome {
+    if !runner.allows_persistent_sessions() || req.schemata_mode == SchemataMode::Disabled {
+        return execute_subprocess_plan(req, runner, baselines, command, cwd, None);
+    }
+    let result = execute_python_schemata_plan_with_killers(
+        req,
+        runner,
+        baselines,
+        &mut ctx.reusable_python_pool,
+        command,
+        cwd,
+    );
+    match result.execution {
+        PythonSchemataExecution::Done(outcome) => outcome,
+        PythonSchemataExecution::Unavailable { reason } => {
+            eprintln!(
+                "[mutator] WARN: Python schemata unavailable ({reason}); falling back to subprocess."
+            );
+            execute_subprocess_plan(req, runner, baselines, command, cwd, None)
+        }
+    }
+}
+
+fn dispatch_rust_schemata<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    command: &Command,
+    cwd: &Path,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    ctx: &mut WorkerContext,
+) -> PlanExecutionOutcome {
+    if !runner.allows_persistent_sessions() || req.schemata_mode == SchemataMode::Disabled {
+        return execute_subprocess_plan(req, runner, baselines, command, cwd, None);
+    }
+    execute_rust_schemata_plan(
+        req,
+        runner,
+        baselines,
+        &mut ctx.reusable_rust_pool,
+        command,
+        cwd,
+    )
+    .plan_outcome
 }
 
 fn try_execute_vitest_schemata<R: Runner + Sync>(
@@ -1147,7 +1212,7 @@ mod tests {
         let mut baselines = BaselineCache::new();
         let mut ctx = WorkerContext::new();
         match execute_file_plan(&req, &runner, &mut baselines, &mut ctx) {
-            PlanExecutionOutcome::Completed { outcomes } => {
+            PlanExecutionOutcome::Completed { outcomes, .. } => {
                 assert_eq!(outcomes.get("m1").map(String::as_str), Some("killed"));
             }
             other => panic!("expected Completed, got {other:?}"),
@@ -1297,7 +1362,7 @@ export async function createVitest(_mode, _cli, overrides) {{
         let mut pre_baselines = BaselineCache::new();
         let mut pre_ctx = WorkerContext::new();
         match execute_file_plan(&pre_req, &FallbackRunner, &mut pre_baselines, &mut pre_ctx) {
-            PlanExecutionOutcome::Completed { outcomes } => {
+            PlanExecutionOutcome::Completed { outcomes, .. } => {
                 assert_eq!(outcomes.get("m-pre-kill").map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get("m-pre-survive").map(String::as_str), Some("survived"));
             }
@@ -1337,7 +1402,7 @@ export async function createVitest(_mode, _cli, overrides) {{
         let mut baselines = BaselineCache::new();
         let mut ctx = WorkerContext::new();
         match execute_file_plan(&req, &FallbackRunner, &mut baselines, &mut ctx) {
-            PlanExecutionOutcome::Completed { outcomes } => {
+            PlanExecutionOutcome::Completed { outcomes, .. } => {
                 assert_eq!(outcomes.get("m-kill").map(String::as_str), Some("killed"));
                 assert_eq!(outcomes.get("m-survive").map(String::as_str), Some("survived"));
                 assert_eq!(outcomes.get("m-dirty").map(String::as_str), Some("killed"));
@@ -1390,7 +1455,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             &mut BaselineCache::new(),
             &mut WorkerContext::new(),
         ) {
-            PlanExecutionOutcome::Completed { outcomes } => {
+            PlanExecutionOutcome::Completed { outcomes, .. } => {
                 assert_eq!(
                     outcomes.get("m-still-persistent").map(String::as_str),
                     Some("killed"),
@@ -1423,7 +1488,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             &mut BaselineCache::new(),
             &mut pre_ctx,
         ) {
-            PlanExecutionOutcome::Completed { outcomes } => {
+            PlanExecutionOutcome::Completed { outcomes, .. } => {
                 assert_eq!(
                     outcomes.get("m-disabled-cwd").map(String::as_str),
                     Some("survived"),
@@ -1452,7 +1517,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             checkpoint: None,
         };
         match execute_file_plan(&req2, &FallbackRunner, &mut baselines, &mut ctx) {
-            PlanExecutionOutcome::Completed { outcomes } => {
+            PlanExecutionOutcome::Completed { outcomes, .. } => {
                 assert_eq!(outcomes.get("m-survive-2").map(String::as_str), Some("survived"));
             }
             other => panic!("expected cached Completed, got {other:?}"),
@@ -1926,7 +1991,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                 checkpoint: None,
             };
             match execute_file_plan(&req_a, &PersistentAllowedRunner, &mut baselines, &mut ctx) {
-                PlanExecutionOutcome::Completed { outcomes } => {
+                PlanExecutionOutcome::Completed { outcomes, .. } => {
                     assert_eq!(outcomes.get("a1").map(String::as_str), Some("killed"));
                     assert_eq!(outcomes.get("a2").map(String::as_str), Some("killed"));
                 }
@@ -1955,7 +2020,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                 checkpoint: None,
             };
             match execute_file_plan(&req_b, &PersistentAllowedRunner, &mut baselines, &mut ctx) {
-                PlanExecutionOutcome::Completed { outcomes } => {
+                PlanExecutionOutcome::Completed { outcomes, .. } => {
                     assert_eq!(outcomes.get("b1").map(String::as_str), Some("killed"));
                 }
                 other => panic!("file B failed: {other:?}"),
@@ -2136,7 +2201,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                     checkpoint: None,
                 };
                 match execute_file_plan(&req, &NoSubprocess, &mut baselines, &mut ctx) {
-                    PlanExecutionOutcome::Completed { outcomes } => {
+                    PlanExecutionOutcome::Completed { outcomes, .. } => {
                         assert_eq!(outcomes.values().next().map(String::as_str), Some("killed"));
                     }
                     other => panic!("batch file {key} failed: {other:?}"),
